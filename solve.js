@@ -70,10 +70,12 @@ function ensureU8(arr, need) {
 function solveAndFormatWasm(
   wasm,
   pCtx,
-  ptrA, pStartsA, n, lenA,
-  ptrB, pStartsB, m, lenB,
+  ptrA, pStartsA, n,
+  ptrB, pStartsB, m,
   workBase,
   jsonMode,
+  oldBareIdx,
+  newBareIdx,
   directOutPtr,
   directOutCap,
 ) {
@@ -81,7 +83,7 @@ function solveAndFormatWasm(
   const saBase = pStartsA >> 2;
   const sbBase = pStartsB >> 2;
 
-  // Trim longest common prefix using WASM i64 eqBytes
+  // Trim longest common prefix using SIMD128 eqBytes
   let prefix = 0;
   const minNM = n < m ? n : m;
   while (prefix < minNM) {
@@ -94,7 +96,7 @@ function solveAndFormatWasm(
     prefix++;
   }
 
-  // Trim longest common suffix using WASM i64 eqBytes
+  // Trim longest common suffix using SIMD128 eqBytes
   let suffix = 0;
   const maxSuf = minNM - prefix;
   while (suffix < maxSuf) {
@@ -111,6 +113,7 @@ function solveAndFormatWasm(
 
   const midN = n - prefix - suffix;
   const midM = m - prefix - suffix;
+  if (midN >= 65530) return null; // packed u32 hash table supports up to 65,529 unique lines
   const minMid = midN < midM ? midN : midM;
 
   let htSize = 64;
@@ -129,12 +132,9 @@ function solveAndFormatWasm(
   const pChIns = align8(pChDels + maxCh * 4);
   const scratchBase = align8(pChIns + maxCh * 4);
 
-  // Region 1: internMiddle scratch
-  const pHtId = scratchBase;
-  const pHtHash = align8(pHtId + htSize * 4);
-  const pIdStart = align8(pHtHash + htSize * 4);
-  const pIdEnd = align8(pIdStart + (midN + 4) * 4);
-  const pFirstPosA = align8(pIdEnd + (midN + 4) * 4);
+  // Region 1: compact 1-array packed-u32 hash table + pFirstPosA
+  const pHt = scratchBase;
+  const pFirstPosA = align8(pHt + htSize * 4);
   const internEnd = align8(pFirstPosA + (midN + 4) * 4);
 
   // Region 2: solveCertifiedWasm scratch (reuses scratchBase!)
@@ -176,7 +176,6 @@ function solveAndFormatWasm(
   const pSplitA = align8(pNextFree + gSlots * 4);
   const pSplitB = align8(pSplitA + gSlots * 4);
   const pSplitG = align8(pSplitB + gSlots * 4);
-  // Keep pChunkTr last so its upper pages are never faulted unless a chunk has large d
   const pChunkTr = align8(pSplitG + gSlots * 4);
   const solveEnd = align8(pChunkTr + 2048 * 1024);
 
@@ -202,8 +201,7 @@ function solveAndFormatWasm(
     const maxId = wasm.internMiddle(
       ptrA, pStartsA, ptrB, pStartsB,
       prefix, midN, midM, htSize,
-      pHtId, pHtHash, pIdStart, pIdEnd,
-      pAIds, pBIds, pCntA, pCntB, pFirstPosA,
+      pHt, pAIds, pBIds, pCntA, pCntB, pFirstPosA,
     );
 
     const cb = pCtx >> 2;
@@ -223,7 +221,6 @@ function solveAndFormatWasm(
 
     numCh = wasm.solveCertifiedWasm(pCtx);
     if (numCh < 0) {
-      // Exact fallback for huge unsplit chunks or low-LIS inputs
       const upperBound = i32[cb + 51] > 0 ? i32[cb + 51] : midN + midM;
       const aBase = pAIds >> 2;
       const bBase = pBIds >> 2;
@@ -243,7 +240,6 @@ function solveAndFormatWasm(
         i32[chIB + k] = tc.ins;
       }
     } else if (i32[cb + 52] !== 0) {
-      // Splice any oversized (>950-line) leaf chunks solved individually in JS
       const aBase = pAIds >> 2;
       const bBase = pBIds >> 2;
       const chOB = pChO >> 2;
@@ -292,7 +288,7 @@ function solveAndFormatWasm(
     }
   }
 
-  // Region 3: compute tight upper bound on formatted hunk bytes so direct output rarely overflows
+  // Exact upper bound on formatted bytes (lines are ALREADY in output encoding, so 1x copy!)
   let hunkRawBytes = 0;
   let hunkLines = 0;
   const chOB = pChO >> 2;
@@ -310,7 +306,7 @@ function solveAndFormatWasm(
     hunkLines += (o1 - o0) + ins;
   }
   const pHunkBounds = scratchBase;
-  const maxOutBytes = (jsonMode ? hunkRawBytes * 6 : hunkRawBytes) + hunkLines * 8 + numCh * 80 + 4096;
+  const maxOutBytes = hunkRawBytes + hunkLines * 8 + numCh * 80 + 4096;
   const useDirect = directOutPtr > 0 && directOutCap >= maxOutBytes;
   const pOut = useDirect ? directOutPtr : align8(pHunkBounds + (maxCh * 2 + 4) * 4);
   const fmtEnd = useDirect
@@ -318,17 +314,11 @@ function solveAndFormatWasm(
     : align8(pOut + maxOutBytes);
   ensureWasmMem(fmtEnd);
 
-  const outLen = jsonMode
-    ? wasm.formatPatchJson(
-        ptrA, pStartsA, n, ptrB, pStartsB, m,
-        pChO, pChP, pChDels, pChIns, numCh,
-        pOut, pHunkBounds,
-      )
-    : wasm.formatPatch(
-        ptrA, pStartsA, n, ptrB, pStartsB, m,
-        pChO, pChP, pChDels, pChIns, numCh,
-        pOut, pHunkBounds,
-      );
+  const outLen = wasm.formatPatch(
+    ptrA, pStartsA, n, ptrB, pStartsB, m,
+    pChO, pChP, pChDels, pChIns, numCh,
+    pOut, pHunkBounds, jsonMode ? 1 : 0, oldBareIdx, newBareIdx,
+  );
 
   return { pOut, outLen, usedDirect: useDirect };
 }
@@ -345,7 +335,7 @@ function runWasmAscii(oldText, newText) {
   const ptrB = align8(ptrA + lenA + 16);
   const pStartsA = align8(ptrB + lenB + 16);
   const scanNeed = pStartsA + (lenA + lenB + 64) * 4;
-  const wasm = ensureWasmMem(Math.max(scanNeed, 24 * 1024 * 1024));
+  const wasm = ensureWasmMem(Math.max(scanNeed, 20 * 1024 * 1024));
 
   if (
     cachedNodeBuf.write(oldText, ptrA, lenA + 4, 'utf8') !== lenA ||
@@ -358,14 +348,17 @@ function runWasmAscii(oldText, newText) {
   const pStartsB = align8(pStartsA + (n + 2) * 4);
   const m = wasm.scanLines(ptrB, lenB, pStartsB);
   const workBase = align8(pStartsB + (m + 2) * 4);
+  const oldBare = n > 0 && cachedU8[ptrA + lenA - 1] !== 10 ? n - 1 : -1;
+  const newBare = m > 0 && cachedU8[ptrB + lenB - 1] !== 10 ? m - 1 : -1;
 
-  const { pOut, outLen } = solveAndFormatWasm(
+  const res = solveAndFormatWasm(
     wasm, pCtx,
-    ptrA, pStartsA, n, lenA,
-    ptrB, pStartsB, m, lenB,
-    workBase, false, 0, 0,
+    ptrA, pStartsA, n,
+    ptrB, pStartsB, m,
+    workBase, false, oldBare, newBare, 0, 0,
   );
-  return cachedNodeBuf.toString('latin1', pOut, pOut + outLen);
+  if (res === null) return null;
+  return cachedNodeBuf.toString('latin1', res.pOut, res.pOut + res.outLen);
 }
 
 // ============================================================================
@@ -460,12 +453,11 @@ function runCasesJsonInWasm(wasm, pRaw, rawLen) {
   const outArrCap = Math.max(Math.min(rawLen, 4 * 1024 * 1024) + 524288, 2 * 1024 * 1024);
   const pStartsSlot0 = align8(pOutArr + outArrCap);
   const slotMaxLines = 65534;
-  const slotBytes = (slotMaxLines + 2) * 4; // 256 KiB fixed hot starts slot
+  const slotBytes = (slotMaxLines + 2) * 4; // 256 KiB hot starts slot
   const pStartsSlot1 = align8(pStartsSlot0 + slotBytes);
-  const ptrStr0 = align8(pStartsSlot1 + slotBytes);
+  const workBase0 = align8(pStartsSlot1 + slotBytes);
 
-  // Reserve enough memory up-front so typical inputs never trigger mem.grow
-  ensureWasmMem(Math.max(ptrStr0 + rawLen + 64, 24 * 1024 * 1024));
+  ensureWasmMem(Math.max(workBase0 + 4 * 1024 * 1024, 20 * 1024 * 1024));
   let rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
 
   let pos = skipWs(rawBuf, 0, rawLen);
@@ -504,9 +496,8 @@ function runCasesJsonInWasm(wasm, pRaw, rawLen) {
 
     let gotOld = false;
     let gotNew = false;
-    let ptrA = 0, pStartsA = 0, n = 0, lenA = 0;
-    let ptrB = 0, pStartsB = 0, m = 0, lenB = 0;
-    let nextStrPtr = ptrStr0;
+    let pStartsA = 0, n = 0, bareA = 0, rawLenA = 0, startA0 = 0;
+    let pStartsB = 0, m = 0, bareB = 0, rawLenB = 0, startB0 = 0;
     let strSlotIdx = 0;
 
     while (pos < rawLen && rawBuf[pos] !== 125) {
@@ -527,37 +518,22 @@ function runCasesJsonInWasm(wasm, pRaw, rawLen) {
             pos = skipWs(rawBuf, pos + 1, rawLen);
             if (pos >= rawLen || rawBuf[pos] !== 34) return null;
 
-            const rem = rawLen - pos;
-            const ptrDst = nextStrPtr;
-            let pStartsDst = strSlotIdx === 0 ? pStartsSlot0 : pStartsSlot1;
-            ensureWasmMem(ptrDst + rem + 64);
-            rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
+            const pStartsDst = strSlotIdx === 0 ? pStartsSlot0 : pStartsSlot1;
             const metaBase = pMeta >> 2;
             cachedI32[metaBase] = slotMaxLines;
 
-            let lineCount = wasm.unescapeJsonAndScan(pRaw, pos, rawLen, ptrDst, pStartsDst, pMeta);
-            if (lineCount === -2) {
-              // File has >= 65,534 lines: retry with unbounded dynamic starts buffer
-              pStartsDst = align8(ptrDst + rem + 64);
-              ensureWasmMem(pStartsDst + ((rem >>> 1) + 16) * 4 + 64);
-              rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
-              cachedI32[metaBase] = 0;
-              lineCount = wasm.unescapeJsonAndScan(pRaw, pos, rawLen, ptrDst, pStartsDst, pMeta);
-              if (lineCount < 0) return null;
-              nextStrPtr = align8(pStartsDst + (lineCount + 2) * 4);
-            } else {
-              if (lineCount < 0) return null; // non-ASCII or \uXXXX -> fallback to JSON.parse
-              const dstLen = cachedI32[metaBase + 1];
-              nextStrPtr = align8(ptrDst + dstLen + 64);
-            }
+            const lineCount = wasm.scanJsonRawSimd(pRaw, pos, rawLen, pStartsDst, pMeta);
+            if (lineCount < 0) return null; // non-ASCII, \u, \/, or >= 65534 lines -> fallback
 
+            const start0 = pos + 1;
             pos = cachedI32[metaBase];
-            const dstLen = cachedI32[metaBase + 1];
+            const bareFlag = cachedI32[metaBase + 1];
+            const strRawLen = cachedI32[metaBase + 2];
             strSlotIdx++;
             if (kOld >= 0) {
-              ptrA = ptrDst; pStartsA = pStartsDst; n = lineCount; lenA = dstLen; gotOld = true;
+              pStartsA = pStartsDst; n = lineCount; bareA = bareFlag; rawLenA = strRawLen; startA0 = start0; gotOld = true;
             } else {
-              ptrB = ptrDst; pStartsB = pStartsDst; m = lineCount; lenB = dstLen; gotNew = true;
+              pStartsB = pStartsDst; m = lineCount; bareB = bareFlag; rawLenB = strRawLen; startB0 = start0; gotNew = true;
             }
           } else {
             const kEnd = skipJsonString(rawBuf, pos, rawLen);
@@ -577,7 +553,7 @@ function runCasesJsonInWasm(wasm, pRaw, rawLen) {
           return null;
         }
         if (pos >= rawLen || rawBuf[pos] !== 125) return null;
-        pos++; // consume '}' of input
+        pos++;
       } else {
         const kEnd = skipJsonString(rawBuf, pos, rawLen);
         if (kEnd < 0) return null;
@@ -598,21 +574,24 @@ function runCasesJsonInWasm(wasm, pRaw, rawLen) {
     }
 
     if (pos >= rawLen || rawBuf[pos] !== 125 || !gotOld || !gotNew) return null;
-    pos++; // consume '}' of case
+    pos++;
 
     if (caseIdx > 0) writeByte(44); // ','
 
-    if (lenA === lenB && wasm.eqBytes(ptrA, ptrB, lenA)) {
+    if (rawLenA === rawLenB && wasm.eqBytes(pRaw + startA0, pRaw + startB0, rawLenA)) {
       writeAscii(`"${FORMAT} old=${n} new=${n} hunks=0 deleted=0 inserted=0\\n"`);
     } else {
       const res = solveAndFormatWasm(
         wasm, pCtx,
-        ptrA, pStartsA, n, lenA,
-        ptrB, pStartsB, m, lenB,
-        nextStrPtr, true,
+        pRaw, pStartsA, n,
+        pRaw, pStartsB, m,
+        workBase0, true,
+        bareA ? n - 1 : -1,
+        bareB ? m - 1 : -1,
         pOutArr + outCursor,
         outArrCap - outCursor,
       );
+      if (res === null) return null;
       rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
       if (res.usedDirect) {
         outCursor += res.outLen;
@@ -652,7 +631,7 @@ function runCasesJsonInWasm(wasm, pRaw, rawLen) {
 export function runCasesJsonBuffer(rawBuf) {
   const rawLen = rawBuf.length;
   const pRaw = 384;
-  const wasm = ensureWasmMem(Math.max(pRaw + rawLen + 64, 24 * 1024 * 1024));
+  const wasm = ensureWasmMem(Math.max(pRaw + rawLen + 64, 20 * 1024 * 1024));
   cachedU8.set(rawBuf, pRaw);
   return runCasesJsonInWasm(wasm, pRaw, rawLen);
 }
@@ -664,7 +643,7 @@ export function runCasesJsonFile(filePath) {
   let wasm;
   try {
     rawLen = fstatSync(fd).size;
-    wasm = ensureWasmMem(Math.max(pRaw + rawLen + 64, 24 * 1024 * 1024));
+    wasm = ensureWasmMem(Math.max(pRaw + rawLen + 64, 20 * 1024 * 1024));
     let got = 0;
     while (got < rawLen) {
       const n = readSync(fd, cachedU8, pRaw + got, rawLen - got, got);

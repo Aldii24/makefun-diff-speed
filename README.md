@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/diff-speed-01-run-20261126/Aldii24/makefun-diff-speed/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 [![reward](https://make.fun/badge/diff-speed-01-run-20261126/Aldii24/makefun-diff-speed/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 
-High-speed exact drop-in implementation of `makefun-diff 1.0.0` powered by a zero-dependency inline-assembled WebAssembly engine: direct-fd zero-copy file reads into WASM linear memory, 64-bit SWAR single-pass JSON string unescaping + line scanning, `i64`-accelerated hint-skipping line interning, full native-WASM two-level certified slack decomposition + exact Myers kernels, and 64-bit SWAR JSON-escaped patch formatting.
+High-speed exact drop-in implementation of `makefun-diff 1.0.0` powered by a zero-dependency inline-assembled WebAssembly SIMD128 engine: direct-fd zero-copy file reads into WASM linear memory, SIMD128 zero-copy raw-JSON line scanning (no unescaping or re-escaping), SIMD128 `eqBytes` + compact 1-array packed-`u32` hint-skipping line interning, native-WASM two-level certified slack decomposition + exact Myers kernels, and pure `memory.copy` JSON patch formatting.
 
 ## Run it
 
