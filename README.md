@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/diff-speed-01-run-20261126/Aldii24/makefun-diff-speed/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 [![reward](https://make.fun/badge/diff-speed-01-run-20261126/Aldii24/makefun-diff-speed/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 
-High-speed exact drop-in implementation of `makefun-diff 1.0.0` powered by a single-module zero-GC symbolic-mnemonic WebAssembly SIMD128 engine: direct-fd zero-copy reads into WASM linear memory, fused single-pass inlined SIMD128 raw-JSON scanning + `u16` hash interning (`old`), 2x-unrolled 32B/iter SIMD128 Block-Sync direct-JSON scanning + interning (`new`), lockstep-block collapsing + Pareto-frontier weighted LIS in L2-resident 576 KiB scratch, two-level certified slack decomposition with exact unique-anchor suffix trimming and forward Myers, and pure `memory.copy` JSON patch formatting.
+High-speed exact drop-in implementation of `makefun-diff 1.0.0` powered by a zero-ESM CommonJS + lazy split WebAssembly SIMD128 engine: direct-fd zero-copy reads into WASM linear memory, zero-waste 32B/iter SIMD128 raw-JSON scanning + packed `(firstPosA<<16)|cntA` hash interning (`old`), 32B/iter SIMD128 Block-Sync direct-JSON scanning + packed `(lastPosB<<16)|cntB` interning (`new`), Theorem-L (`O(G)` forward+backward Kadane) exact local certified splitting with 3 KiB bitset Pareto-frontier weighted LIS and `O(1)` direct single-gap emission, and pure `memory.copy` JSON patch formatting.
 
 ## Run it
 
