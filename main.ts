@@ -2,7 +2,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 
+// Tune V8 for short-lived CPU-timed execution: keep Maglev fast path while
+// disabling background compiler threads that burn extra multi-thread CPU time.
 setFlagsFromString('--no-incremental-marking');
+setFlagsFromString('--no-concurrent-recompilation');
+setFlagsFromString('--no-turbofan');
+setFlagsFromString('--no-concurrent-sparkplug');
 
 const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as {
   run: (input: { old: string; new: string }) => string;

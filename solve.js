@@ -1,48 +1,72 @@
 // High-speed exact drop-in implementation of makefun-diff 1.0.0.
-// Uses single-allocation reusable typed-array buffers, hint-accelerated zero-substring
-// line interning, two-level certified slack-based exact decomposition via crossing
-// LIS pairs and disjoint guarded gap lower bounds, with exact pruned Myers fallback.
+// Uses reusable flat typed-array buffers (zero GC pressure), O(1) sampled line hashing
+// with run-skipping hint acceleration, packed bitmask flags, two-level certified
+// slack-based exact decomposition via crossing LIS pairs and disjoint guarded gap
+// lower bounds, with exact pruned forward Myers fallback.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
 
-// Reusable module-level scratch buffers (zero GC pressure across cases).
-let scratchStartsA = new Int32Array(65536);
-let scratchEndsA = new Int32Array(65536);
-let scratchStartsB = new Int32Array(65536);
-let scratchEndsB = new Int32Array(65536);
+// Bitmask flags per interned line ID
+const F_UNIQ = 1;
+const F_IN_LIS = 2;
+const F_PAIRED = 4;
+const F_WIDE_NL = 8;
 
-let scratchHtId = new Int32Array(131072);
-let scratchHtHash = new Int32Array(131072);
-let scratchIdStart = new Int32Array(65536);
-let scratchIdEnd = new Int32Array(65536);
-let scratchAIds = new Int32Array(65536);
-let scratchBIds = new Int32Array(65536);
-let scratchCntA = new Int32Array(65536);
-let scratchCntB = new Int32Array(65536);
+// Lazily-grown reusable module-level scratch buffers
+let scratchStartsA = new Int32Array(4096);
+let scratchEndsA = new Int32Array(4096);
+let scratchStartsB = new Int32Array(4096);
+let scratchEndsB = new Int32Array(4096);
 
-let scratchPosB = new Int32Array(65536);
-let scratchIsUniq = new Uint8Array(65536);
-let scratchTailsVal = new Int32Array(65536);
-let scratchTailsIdx = new Int32Array(65536);
-let scratchMatchA = new Int32Array(65536);
-let scratchMatchB = new Int32Array(65536);
-let scratchPrevMatch = new Int32Array(65536);
-let scratchAncA = new Int32Array(65536);
-let scratchAncB = new Int32Array(65536);
-let scratchInLis = new Uint8Array(65536);
-let scratchLisUsed = new Uint8Array(65536);
-let scratchPaired = new Uint8Array(65536);
-let scratchIsWideNl = new Uint8Array(65536);
+let scratchHtId = new Int32Array(4096);
+let scratchHtHash = new Int32Array(4096);
+let scratchIdStart = new Int32Array(4096);
+let scratchIdEnd = new Int32Array(4096);
+let scratchAIds = new Int32Array(4096);
+let scratchBIds = new Int32Array(4096);
+let scratchCntA = new Int32Array(4096);
+let scratchCntB = new Int32Array(4096);
+let scratchFirstPosA = new Int32Array(4096);
 
-let scratchV = new Int32Array(4096);
-let scratchChunkVP = new Int32Array(2048);
-let scratchChunkVC = new Int32Array(2048);
-let scratchChunkTrace = new Int32Array(32768);
-let scratchChunkOff = new Int32Array(1024);
-let scratchOpKind = new Uint8Array(1024);
-let scratchOpX = new Int32Array(1024);
-let scratchOpY = new Int32Array(1024);
+let scratchPosB = new Int32Array(4096);
+let scratchFlags = new Uint8Array(4096);
+let scratchTailsVal = new Int32Array(4096);
+let scratchTailsIdx = new Int32Array(4096);
+let scratchMatchA = new Int32Array(4096);
+let scratchMatchB = new Int32Array(4096);
+let scratchPrevMatch = new Int32Array(4096);
+let scratchAncA = new Int32Array(4096);
+let scratchAncB = new Int32Array(4096);
+let scratchLisUsed = new Uint8Array(4096);
+
+// Flat gap arrays (zero per-gap JS object allocation)
+let gX0 = new Int32Array(2048);
+let gY0 = new Int32Array(2048);
+let gX1 = new Int32Array(2048);
+let gY1 = new Int32Array(2048);
+let gC = new Int32Array(2048);
+let gU = new Int32Array(2048);
+let gPot = new Int32Array(2048);
+let gLAnc = new Int32Array(2048);
+let gRAnc = new Int32Array(2048);
+let gW = new Int32Array(2048);
+
+// Flat change-run arrays (zero per-change JS object allocation)
+let chO = new Int32Array(2048);
+let chP = new Int32Array(2048);
+let chDels = new Int32Array(2048);
+let chIns = new Int32Array(2048);
+let chLen = 0;
+
+let scratchV = new Int32Array(2048);
+let scratchChunkVP = new Int32Array(1024);
+let scratchChunkVC = new Int32Array(1024);
+let scratchChunkTrace = new Int32Array(16384);
+let scratchChunkOff = new Int32Array(512);
+let scratchOpKind = new Uint8Array(512);
+let scratchOpX = new Int32Array(512);
+let scratchOpY = new Int32Array(512);
 
 function ensureI32(arr, need) {
   if (arr.length >= need) return arr;
@@ -58,9 +82,54 @@ function ensureU8(arr, need) {
   return new Uint8Array(cap);
 }
 
-/**
- * Scan line boundaries in `text` into reusable Int32Arrays.
- */
+function growGaps(need) {
+  let cap = gX0.length;
+  while (cap < need) cap <<= 1;
+  const grow = (old) => {
+    const n = new Int32Array(cap);
+    n.set(old);
+    return n;
+  };
+  gX0 = grow(gX0);
+  gY0 = grow(gY0);
+  gX1 = grow(gX1);
+  gY1 = grow(gY1);
+  gC = grow(gC);
+  gU = grow(gU);
+  gPot = grow(gPot);
+  gLAnc = grow(gLAnc);
+  gRAnc = grow(gRAnc);
+  gW = grow(gW);
+}
+
+function pushChange(o, p, dels, ins) {
+  if (chLen > 0) {
+    const last = chLen - 1;
+    if (chO[last] + chDels[last] === o && chP[last] + chIns[last] === p) {
+      chDels[last] += dels;
+      chIns[last] += ins;
+      return;
+    }
+  }
+  if (chLen === chO.length) {
+    const cap = chO.length << 1;
+    const grow = (old) => {
+      const n = new Int32Array(cap);
+      n.set(old);
+      return n;
+    };
+    chO = grow(chO);
+    chP = grow(chP);
+    chDels = grow(chDels);
+    chIns = grow(chIns);
+  }
+  chO[chLen] = o;
+  chP[chLen] = p;
+  chDels[chLen] = dels;
+  chIns[chLen] = ins;
+  chLen++;
+}
+
 function scanLines(text, isA) {
   const len = text.length;
   let starts = isA ? scratchStartsA : scratchStartsB;
@@ -106,9 +175,6 @@ function linesEqual(aText, aStart, aEnd, bText, bStart, bEnd) {
   return aText.slice(aStart, aEnd) === bText.slice(bStart, bEnd);
 }
 
-/**
- * O(1) sampled 32-bit hash over text[start..end) (exactness is enforced by linesEqual).
- */
 function hashSlice(text, start, end) {
   const len = end - start;
   let h = (2166136261 ^ len) | 0;
@@ -152,8 +218,6 @@ function hashSlice(text, start, end) {
 
 /**
  * Hint-accelerated zero-substring line interning using reusable open-addressing tables.
- * In `newText`, checks the predicted next line in `oldText` first, skipping hashing and
- * hash-table probing on ~90% of unchanged lines.
  */
 function internLines(oldText, aStarts, aEnds, newText, bStarts, bEnds, prefix, midN, midM) {
   let htSize = 64;
@@ -173,16 +237,16 @@ function internLines(oldText, aStarts, aEnds, newText, bStarts, bEnds, prefix, m
   scratchAIds = ensureI32(scratchAIds, midN);
   scratchBIds = ensureI32(scratchBIds, midM);
   scratchCntA = ensureI32(scratchCntA, midN + 2);
+  scratchFirstPosA = ensureI32(scratchFirstPosA, midN + 2);
 
   const idStart = scratchIdStart;
   const idEnd = scratchIdEnd;
   const aIds = scratchAIds;
   const bIds = scratchBIds;
   const cntA = scratchCntA;
+  const firstPosA = scratchFirstPosA;
 
-  // Also record last occurrence in A (0-based in midN) for hint tracking when scanning B!
   let nextId = 1;
-
   for (let i = 0; i < midN; i++) {
     const idx = prefix + i;
     const s = aStarts[idx];
@@ -200,6 +264,7 @@ function internLines(oldText, aStarts, aEnds, newText, bStarts, bEnds, prefix, m
         idStart[id] = s;
         idEnd[id] = e;
         cntA[id] = 0;
+        firstPosA[id] = i;
         break;
       }
       if (htHash[slot] === h) {
@@ -219,14 +284,6 @@ function internLines(oldText, aStarts, aEnds, newText, bStarts, bEnds, prefix, m
   const cntB = scratchCntB;
   cntB.fill(0, 0, nextId + 1);
 
-  // Track first occurrence in A for unique IDs to re-sync hint after edits!
-  scratchPosB = ensureI32(scratchPosB, nextId + 1);
-  const firstPosA = scratchPosB;
-  for (let i = 0; i < midN; i++) {
-    const id = aIds[i];
-    if (cntA[id] === 1) firstPosA[id] = i;
-  }
-
   let hintA = 0;
   for (let j = 0; j < midM; j++) {
     const idx = prefix + j;
@@ -234,7 +291,7 @@ function internLines(oldText, aStarts, aEnds, newText, bStarts, bEnds, prefix, m
     const e = bEnds[idx];
     const len = e - s;
 
-    // Fast path: check predicted next line in oldText (hits ~85-90% of the time!)
+    // Fast run-matching path against predicted position hintA in oldText
     if (hintA < midN) {
       const aIdx = prefix + hintA;
       const as = aStarts[aIdx];
@@ -244,9 +301,22 @@ function internLines(oldText, aStarts, aEnds, newText, bStarts, bEnds, prefix, m
         bIds[j] = id;
         cntB[id]++;
         hintA++;
+        // Tight run loop for consecutive unchanged lines
+        while (j + 1 < midM && hintA < midN) {
+          const nj = j + 1;
+          const ns = bStarts[prefix + nj];
+          const ne = bEnds[prefix + nj];
+          const nas = aStarts[prefix + hintA];
+          const nae = aEnds[prefix + hintA];
+          if (nae - nas !== ne - ns || !linesEqual(newText, ns, ne, oldText, nas, nae)) break;
+          const nid = aIds[hintA];
+          bIds[nj] = nid;
+          cntB[nid]++;
+          j = nj;
+          hintA++;
+        }
         continue;
       }
-      // Also check hintA + 1 (1-line deletion) to stay synced without hashing
       if (hintA + 1 < midN) {
         const aIdx1 = prefix + hintA + 1;
         const as1 = aStarts[aIdx1];
@@ -294,9 +364,6 @@ function internLines(oldText, aStarts, aEnds, newText, bStarts, bEnds, prefix, m
   return { aIds, bIds, cntA, cntB, maxId: nextId };
 }
 
-/**
- * Compute exact edit distance of a small slice A[x0..x1) vs B[y0..y1) using Myers.
- */
 function smallEditDist(aIds, bIds, x0, x1, y0, y1) {
   while (x0 < x1 && y0 < y1 && aIds[x0] === bIds[y0]) {
     x0++;
@@ -310,7 +377,24 @@ function smallEditDist(aIds, bIds, x0, x1, y0, y1) {
   const gm = y1 - y0;
   if (gn === 0) return gm;
   if (gm === 0) return gn;
-  if (gn === 1 && gm === 1) return 2;
+  if (gn === 1) {
+    const v = aIds[x0];
+    if (v >= 0) {
+      for (let j = y0; j < y1; j++) {
+        if (bIds[j] === v) return gm - 1;
+      }
+    }
+    return gm + 1;
+  }
+  if (gm === 1) {
+    const v = bIds[y0];
+    if (v >= 0) {
+      for (let i = x0; i < x1; i++) {
+        if (aIds[i] === v) return gn - 1;
+      }
+    }
+    return gn + 1;
+  }
 
   const gMax = gn + gm;
   const need = 2 * gMax + 3;
@@ -343,24 +427,11 @@ function smallEditDist(aIds, bIds, x0, x1, y0, y1) {
   return gMax;
 }
 
-function pushChange(changes, o, p, dels, ins) {
-  const len = changes.length;
-  if (len > 0) {
-    const prev = changes[len - 1];
-    if (prev.o + prev.dels === o && prev.p + prev.ins === p) {
-      prev.dels += dels;
-      prev.ins += ins;
-      return;
-    }
-  }
-  changes.push({ o, p, dels, ins });
-}
-
 /**
  * Exact forward Myers with makefun-diff's deletion-over-insertion tie-breaking
  * on a subrange A[baseA .. baseA + n) vs B[baseB .. baseB + m).
  */
-function myersExactChunk(aIds, bIds, baseA, n, baseB, m, changes) {
+function myersExactChunk(aIds, bIds, baseA, n, baseB, m) {
   let pre = 0;
   while (pre < n && pre < m && aIds[baseA + pre] === bIds[baseB + pre]) pre++;
   baseA += pre;
@@ -370,15 +441,39 @@ function myersExactChunk(aIds, bIds, baseA, n, baseB, m, changes) {
 
   if (n === 0 && m === 0) return;
   if (n === 0) {
-    pushChange(changes, baseA, baseB, 0, m);
+    pushChange(baseA, baseB, 0, m);
     return;
   }
   if (m === 0) {
-    pushChange(changes, baseA, baseB, n, 0);
+    pushChange(baseA, baseB, n, 0);
     return;
   }
-  if (n === 1 && m === 1) {
-    pushChange(changes, baseA, baseB, 1, 1);
+  if (n === 1) {
+    const v = aIds[baseA];
+    if (v >= 0) {
+      for (let j = 1; j < m; j++) {
+        if (bIds[baseB + j] === v) {
+          pushChange(baseA, baseB, 0, j);
+          if (j + 1 < m) pushChange(baseA + 1, baseB + j + 1, 0, m - j - 1);
+          return;
+        }
+      }
+    }
+    pushChange(baseA, baseB, 1, m);
+    return;
+  }
+  if (m === 1) {
+    const v = bIds[baseB];
+    if (v >= 0) {
+      for (let i = 1; i < n; i++) {
+        if (aIds[baseA + i] === v) {
+          pushChange(baseA, baseB, i, 0);
+          if (i + 1 < n) pushChange(baseA + i + 1, baseB + 1, n - i - 1, 0);
+          return;
+        }
+      }
+    }
+    pushChange(baseA, baseB, n, 1);
     return;
   }
 
@@ -489,26 +584,33 @@ function myersExactChunk(aIds, bIds, baseA, n, baseB, m, changes) {
 
   for (let i = 0; i < finalD; i++) {
     const kind = opKind[i];
-    pushChange(changes, opX[i], opY[i], kind === 0 ? 1 : 0, kind === 1 ? 1 : 0);
+    pushChange(opX[i], opY[i], kind === 0 ? 1 : 0, kind === 1 ? 1 : 0);
   }
 }
 
 /**
  * Exact forward Myers fallback with admissible lower-bound pruning (d + h(x, y) <= U).
+ * Appends directly into flat change arrays chO/chP/chDels/chIns offset by baseA/baseB.
  */
-function myersExactPrunedFallback(aIds, n, bIds, m, upperBound) {
-  if (n === 0 && m === 0) return [];
-  if (n === 0) return [{ o: 0, p: 0, dels: 0, ins: m }];
-  if (m === 0) return [{ o: 0, p: 0, dels: n, ins: 0 }];
+function myersExactPrunedFallback(aIds, baseA, n, bIds, baseB, m, upperBound) {
+  if (n === 0 && m === 0) return;
+  if (n === 0) {
+    pushChange(baseA, baseB, 0, m);
+    return;
+  }
+  if (m === 0) {
+    pushChange(baseA, baseB, n, 0);
+    return;
+  }
 
   const unmA = new Int32Array(n + 1);
   for (let i = n - 1, acc = 0; i >= 0; i--) {
-    if (aIds[i] < 0) acc++;
+    if (aIds[baseA + i] < 0) acc++;
     unmA[i] = acc;
   }
   const unmB = new Int32Array(m + 1);
   for (let j = m - 1, acc = 0; j >= 0; j--) {
-    if (bIds[j] < 0) acc++;
+    if (bIds[baseB + j] < 0) acc++;
     unmB[j] = acc;
   }
 
@@ -527,8 +629,8 @@ function myersExactPrunedFallback(aIds, n, bIds, m, upperBound) {
   let traceLen = 0;
 
   let x0 = 0;
-  while (x0 < n && x0 < m && aIds[x0] === bIds[x0]) x0++;
-  if (x0 >= n && x0 >= m) return [];
+  while (x0 < n && x0 < m && aIds[baseA + x0] === bIds[baseB + x0]) x0++;
+  if (x0 >= n && x0 >= m) return;
 
   VPrev[offset] = x0;
   traceKLo[0] = 0;
@@ -573,7 +675,7 @@ function myersExactPrunedFallback(aIds, n, bIds, m, upperBound) {
       let x = byDel >= byIns ? byDel : byIns;
       let y = x - k;
 
-      while (x < n && y < m && aIds[x] === bIds[y]) {
+      while (x < n && y < m && aIds[baseA + x] === bIds[baseB + y]) {
         x++;
         y++;
       }
@@ -629,9 +731,13 @@ function myersExactPrunedFallback(aIds, n, bIds, m, upperBound) {
     throw new Error('makefun-diff: pruned search did not reach end');
   }
 
-  const opKind = new Uint8Array(finalD);
-  const opX = new Int32Array(finalD);
-  const opY = new Int32Array(finalD);
+  scratchOpKind = ensureU8(scratchOpKind, finalD);
+  scratchOpX = ensureI32(scratchOpX, finalD);
+  scratchOpY = ensureI32(scratchOpY, finalD);
+  const opKind = scratchOpKind;
+  const opX = scratchOpX;
+  const opY = scratchOpY;
+
   let k = delta;
   for (let d = finalD; d >= 1; d--) {
     const pLo = traceKLo[d - 1];
@@ -651,47 +757,55 @@ function myersExactPrunedFallback(aIds, n, bIds, m, upperBound) {
 
     if (byDel >= byIns) {
       opKind[d - 1] = 0;
-      opX[d - 1] = remX;
-      opY[d - 1] = remX - kDel;
+      opX[d - 1] = baseA + remX;
+      opY[d - 1] = baseB + remX - kDel;
       k = kDel;
     } else {
       opKind[d - 1] = 1;
-      opX[d - 1] = addX;
-      opY[d - 1] = addX - kIns;
+      opX[d - 1] = baseA + addX;
+      opY[d - 1] = baseB + addX - kIns;
       k = kIns;
     }
   }
 
-  const changes = [];
   for (let i = 0; i < finalD; i++) {
     const kind = opKind[i];
-    pushChange(changes, opX[i], opY[i], kind === 0 ? 1 : 0, kind === 1 ? 1 : 0);
+    pushChange(opX[i], opY[i], kind === 0 ? 1 : 0, kind === 1 ? 1 : 0);
   }
-  return changes;
+}
+
+function solveLeafChunk(aIds, bIds, startA, endA, startB, endB) {
+  const cn = endA - startA;
+  const cm = endB - startB;
+  if (cn <= 0 && cm <= 0) return;
+  if (cn + cm > 8000) {
+    myersExactPrunedFallback(aIds, startA, cn, bIds, startB, cm, cn + cm);
+  } else {
+    myersExactChunk(aIds, bIds, startA, cn, startB, cm);
+  }
 }
 
 /**
- * Certified two-level exact decomposition solver.
+ * Certified two-level exact decomposition solver. Populates chO/chP/chDels/chIns/chLen.
  */
 function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
   if (n + m <= 128) {
-    const changes = [];
-    myersExactChunk(aIds, bIds, 0, n, 0, m, changes);
-    return changes;
+    myersExactChunk(aIds, bIds, 0, n, 0, m);
+    return;
   }
 
-  // 1. Identify 1-to-1 unique lines (reuse scratch buffers)
+  // 1. Identify 1-to-1 unique lines using packed bitmask `flags`
   scratchPosB = ensureI32(scratchPosB, maxId + 1);
-  scratchIsUniq = ensureU8(scratchIsUniq, maxId + 1);
+  scratchFlags = ensureU8(scratchFlags, maxId + 1);
   const posB = scratchPosB;
-  const isUniq = scratchIsUniq;
-  isUniq.fill(0, 0, maxId + 1);
+  const flags = scratchFlags;
+  flags.fill(0, 0, maxId + 1);
 
   for (let j = 0; j < m; j++) {
     const id = bIds[j];
     if (id > 0 && cntA[id] === 1 && cntB[id] === 1) {
       posB[id] = j + 1;
-      isUniq[id] = 1;
+      flags[id] = F_UNIQ;
     }
   }
 
@@ -712,9 +826,8 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
   let lis = 0;
   for (let i = 0; i < n; i++) {
     const id = aIds[i];
-    if (id <= 0 || isUniq[id] === 0) continue;
+    if (id <= 0 || (flags[id] & F_UNIQ) === 0) continue;
     const jb = posB[id] - 1;
-    // Fast path: 98% of unique lines append directly to the end of tailsVal!
     let lo;
     if (lis === 0 || tailsVal[lis - 1] < jb) {
       lo = lis;
@@ -737,17 +850,15 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
   }
 
   if (lis < 4) {
-    return myersExactPrunedFallback(aIds, n, bIds, m, n + m);
+    myersExactPrunedFallback(aIds, 0, n, bIds, 0, m, n + m);
+    return;
   }
 
   // Reconstruct LIS arrays: 1-based indices 1..lis
   scratchAncA = ensureI32(scratchAncA, lis + 2);
   scratchAncB = ensureI32(scratchAncB, lis + 2);
-  scratchInLis = ensureU8(scratchInLis, maxId + 1);
   const ancA = scratchAncA;
   const ancB = scratchAncB;
-  const inLis = scratchInLis;
-  inLis.fill(0, 0, maxId + 1);
 
   let cur = tailsIdx[lis - 1];
   for (let idx = lis; idx >= 1; idx--) {
@@ -755,7 +866,7 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
     const bi = matchB[cur];
     ancA[idx] = ai;
     ancB[idx] = bi;
-    inLis[aIds[ai]] = 1;
+    flags[aIds[ai]] |= F_IN_LIS;
     cur = prevMatch[cur];
   }
   ancA[0] = -1;
@@ -765,14 +876,8 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
 
   // 3. Pair tight non-LIS 1-to-1 unique lines (span <= 2) first
   scratchLisUsed = ensureU8(scratchLisUsed, lis + 2);
-  scratchPaired = ensureU8(scratchPaired, maxId + 1);
-  scratchIsWideNl = ensureU8(scratchIsWideNl, maxId + 1);
   const lisUsed = scratchLisUsed;
-  const paired = scratchPaired;
-  const isWideNl = scratchIsWideNl;
   lisUsed.fill(0, 0, lis + 2);
-  paired.fill(0, 0, maxId + 1);
-  isWideNl.fill(0, 0, maxId + 1);
 
   const nonLisCount = mc - lis;
   const wideNlId = nonLisCount > 0 ? new Int32Array(nonLisCount) : null;
@@ -784,7 +889,7 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
     let idxA = 0;
     for (let i = 0; i < n; i++) {
       const id = aIds[i];
-      if (id <= 0 || isUniq[id] === 0 || inLis[id] !== 0) continue;
+      if (id <= 0 || (flags[id] & (F_UNIQ | F_IN_LIS)) !== F_UNIQ) continue;
       while (idxA < lis && ancA[idxA + 1] < i) idxA++;
       const jb = posB[id] - 1;
       let lo = 0;
@@ -802,7 +907,7 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
           for (let r = cLo; r <= cHi; r++) {
             if (lisUsed[r] === 0) {
               lisUsed[r] = 2;
-              paired[id] = 1;
+              flags[id] |= F_PAIRED;
               break;
             }
           }
@@ -811,14 +916,14 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
           wideNlLo[wideNlLen] = cLo;
           wideNlHi[wideNlLen] = cHi;
           wideNlLen++;
-          isWideNl[id] = 1;
+          flags[id] |= F_WIDE_NL;
         }
       }
     }
   }
 
-  // 4. Collect non-empty gaps between consecutive LIS anchors
-  let gaps = [];
+  // 4. Collect non-empty gaps into flat typed arrays
+  let G = 0;
   for (let g = 0; g <= lis; g++) {
     let x0 = g === 0 ? 0 : ancA[g] + 1;
     let y0 = g === 0 ? 0 : ancB[g] + 1;
@@ -836,7 +941,8 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
     const gn = x1 - x0;
     const gm = y1 - y0;
     if (gn + gm > 400) {
-      return myersExactPrunedFallback(aIds, n, bIds, m, n + m);
+      myersExactPrunedFallback(aIds, 0, n, bIds, 0, m, n + m);
+      return;
     }
     const c = smallEditDist(aIds, bIds, x0, x1, y0, y1);
     let u = 0;
@@ -846,7 +952,7 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
       if (id < 0) {
         u++;
         potBase++;
-      } else if (paired[id] !== 0 || isWideNl[id] !== 0) {
+      } else if ((flags[id] & (F_PAIRED | F_WIDE_NL)) !== 0) {
         potBase++;
       }
     }
@@ -855,30 +961,41 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
       if (id < 0) {
         u++;
         potBase++;
-      } else if (paired[id] !== 0 || isWideNl[id] !== 0) {
+      } else if ((flags[id] & (F_PAIRED | F_WIDE_NL)) !== 0) {
         potBase++;
       }
     }
-    gaps.push({ x0, y0, x1, y1, c, u, potBase, leftAnc: g, rightAnc: g + 1, w: 0 });
+    if (G === gX0.length) growGaps(G + 1);
+    gX0[G] = x0;
+    gY0[G] = y0;
+    gX1[G] = x1;
+    gY1[G] = y1;
+    gC[G] = c;
+    gU[G] = u;
+    gPot[G] = potBase;
+    gLAnc[G] = g;
+    gRAnc[G] = g + 1;
+    G++;
   }
 
-  if (gaps.length === 0) return [];
+  if (G === 0) return;
 
-  // 5. Merge tiny adjacent under-guarded gaps
+  // 5. Merge tiny adjacent under-guarded gaps in-place
   let merged = true;
   while (merged) {
     merged = false;
-    const next = [];
-    for (let i = 0; i < gaps.length; i++) {
-      const curG = gaps[i];
-      if (next.length > 0) {
-        const prevG = next[next.length - 1];
-        const needPrev = prevG.c > prevG.potBase ? ((prevG.c - prevG.potBase + 1) >> 1) : 0;
-        const needCur = curG.c > curG.potBase ? ((curG.c - curG.potBase + 1) >> 1) : 0;
-        if (needPrev + needCur > 0 && prevG.c + curG.c <= 80 && (curG.x1 - prevG.x0) + (curG.y1 - prevG.y0) <= 240) {
+    let outG = 0;
+    for (let i = 0; i < G; i++) {
+      if (outG > 0) {
+        const p = outG - 1;
+        const needPrev = gC[p] > gPot[p] ? ((gC[p] - gPot[p] + 1) >> 1) : 0;
+        const needCur = gC[i] > gPot[i] ? ((gC[i] - gPot[i] + 1) >> 1) : 0;
+        if (needPrev + needCur > 0 && gC[p] + gC[i] <= 80 && (gX1[i] - gX0[p]) + (gY1[i] - gY0[p]) <= 240) {
           let freeU = 0;
           let hasPartner = false;
-          for (let r = prevG.rightAnc; r <= curG.leftAnc; r++) {
+          const rStart = gRAnc[p];
+          const rEnd = gLAnc[i];
+          for (let r = rStart; r <= rEnd; r++) {
             const st = lisUsed[r];
             if (st === 0) freeU++;
             else if (st === 2) {
@@ -887,61 +1004,70 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
             }
           }
           if (!hasPartner && freeU < needPrev + needCur) {
-            const mc2 = smallEditDist(aIds, bIds, prevG.x0, curG.x1, prevG.y0, curG.y1);
-            for (let r = prevG.rightAnc; r <= curG.leftAnc; r++) lisUsed[r] = 3;
-            prevG.x1 = curG.x1;
-            prevG.y1 = curG.y1;
-            prevG.rightAnc = curG.rightAnc;
-            prevG.c = mc2;
+            const mc2 = smallEditDist(aIds, bIds, gX0[p], gX1[i], gY0[p], gY1[i]);
+            for (let r = rStart; r <= rEnd; r++) lisUsed[r] = 3;
+            gX1[p] = gX1[i];
+            gY1[p] = gY1[i];
+            gRAnc[p] = gRAnc[i];
+            gC[p] = mc2;
             let u = 0;
             let potBase = 0;
-            for (let x = prevG.x0; x < prevG.x1; x++) {
+            for (let x = gX0[p]; x < gX1[p]; x++) {
               const id = aIds[x];
               if (id < 0) {
                 u++;
                 potBase++;
-              } else if (paired[id] !== 0 || isWideNl[id] !== 0) {
+              } else if ((flags[id] & (F_PAIRED | F_WIDE_NL)) !== 0) {
                 potBase++;
               }
             }
-            for (let y = prevG.y0; y < prevG.y1; y++) {
+            for (let y = gY0[p]; y < gY1[p]; y++) {
               const id = bIds[y];
               if (id < 0) {
                 u++;
                 potBase++;
-              } else if (paired[id] !== 0 || isWideNl[id] !== 0) {
+              } else if ((flags[id] & (F_PAIRED | F_WIDE_NL)) !== 0) {
                 potBase++;
               }
             }
-            prevG.u = u;
-            prevG.potBase = potBase;
+            gU[p] = u;
+            gPot[p] = potBase;
             merged = true;
             continue;
           }
         }
       }
-      next.push(curG);
+      if (outG !== i) {
+        gX0[outG] = gX0[i];
+        gY0[outG] = gY0[i];
+        gX1[outG] = gX1[i];
+        gY1[outG] = gY1[i];
+        gC[outG] = gC[i];
+        gU[outG] = gU[i];
+        gPot[outG] = gPot[i];
+        gLAnc[outG] = gLAnc[i];
+        gRAnc[outG] = gRAnc[i];
+      }
+      outG++;
     }
-    gaps = next;
+    G = outG;
   }
 
-  const G = gaps.length;
   let U = 0;
-  for (let t = 0; t < G; t++) U += gaps[t].c;
+  for (let t = 0; t < G; t++) U += gC[t];
 
   // 6. Reserve disjoint guard LIS anchors
   const takeL = new Int32Array(G);
   const takeR = new Int32Array(G);
   for (let t = 0; t < G; t++) {
-    const g = gaps[t];
-    const rem = g.c - g.potBase;
+    const rem = gC[t] - gPot[t];
     if (rem <= 0) continue;
     const need = (rem + 1) >> 1;
 
     if (t > 0) {
-      const leftStart = gaps[t - 1].rightAnc;
+      const leftStart = gRAnc[t - 1];
       let taken = 0;
-      for (let r = g.leftAnc; r >= leftStart && taken < need; r--) {
+      for (let r = gLAnc[t]; r >= leftStart && taken < need; r--) {
         if (lisUsed[r] === 0) {
           lisUsed[r] = 1;
           taken++;
@@ -951,11 +1077,10 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
     }
 
     if (t < G - 1) {
-      const rightEnd = gaps[t + 1].leftAnc;
-      const nextG = gaps[t + 1];
-      const nextNeed = nextG.c > nextG.potBase ? ((nextG.c - nextG.potBase + 1) >> 1) : 0;
+      const rightEnd = gLAnc[t + 1];
+      const nextNeed = gC[t + 1] > gPot[t + 1] ? ((gC[t + 1] - gPot[t + 1] + 1) >> 1) : 0;
       let avail = 0;
-      for (let r = g.rightAnc; r <= rightEnd; r++) {
+      for (let r = gRAnc[t]; r <= rightEnd; r++) {
         if (lisUsed[r] === 0) avail++;
       }
       let maxTake = need;
@@ -963,7 +1088,7 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
         maxTake = Math.min(need, Math.floor((avail * need) / (need + nextNeed)));
       }
       let taken = 0;
-      for (let r = g.rightAnc; r <= rightEnd && taken < maxTake; r++) {
+      for (let r = gRAnc[t]; r <= rightEnd && taken < maxTake; r++) {
         if (lisUsed[r] === 0) {
           lisUsed[r] = 1;
           taken++;
@@ -1002,31 +1127,34 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
       if (r <= cHi) {
         lisUsed[r] = 2;
         nextFree[r] = r + 1;
-        paired[wideNlId[p]] = 1;
+        flags[wideNlId[p]] |= F_PAIRED;
       }
     }
   }
 
-  // 8. Verify exact per-gap lower bound w[t] and global totalLB
+  // 8. Verify exact per-gap lower bound gW[t] and global totalLB
   let totalLB = 0;
   for (let t = 0; t < G; t++) {
-    const g = gaps[t];
-    let actualBase = g.u;
-    if (g.potBase > g.u) {
-      for (let i = g.x0; i < g.x1; i++) {
+    let actualBase = gU[t];
+    if (gPot[t] > actualBase) {
+      const x0 = gX0[t];
+      const x1 = gX1[t];
+      for (let i = x0; i < x1; i++) {
         const id = aIds[i];
-        if (id > 0 && paired[id] !== 0) actualBase++;
+        if (id > 0 && (flags[id] & F_PAIRED) !== 0) actualBase++;
       }
-      for (let j = g.y0; j < g.y1; j++) {
+      const y0 = gY0[t];
+      const y1 = gY1[t];
+      for (let j = y0; j < y1; j++) {
         const id = bIds[j];
-        if (id > 0 && paired[id] !== 0) actualBase++;
+        if (id > 0 && (flags[id] & F_PAIRED) !== 0) actualBase++;
       }
     }
-    if (actualBase < g.potBase) {
-      const need = g.c > actualBase ? ((g.c - actualBase + 1) >> 1) : 0;
+    if (actualBase < gPot[t]) {
+      const need = gC[t] > actualBase ? ((gC[t] - actualBase + 1) >> 1) : 0;
       if (t > 0 && takeL[t] < need) {
-        const leftStart = gaps[t - 1].rightAnc;
-        for (let r = g.leftAnc; r >= leftStart && takeL[t] < need; r--) {
+        const leftStart = gRAnc[t - 1];
+        for (let r = gLAnc[t]; r >= leftStart && takeL[t] < need; r--) {
           if (lisUsed[r] === 0) {
             lisUsed[r] = 1;
             takeL[t]++;
@@ -1034,8 +1162,8 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
         }
       }
       if (t < G - 1 && takeR[t] < need) {
-        const rightEnd = gaps[t + 1].leftAnc;
-        for (let r = g.rightAnc; r <= rightEnd && takeR[t] < need; r++) {
+        const rightEnd = gLAnc[t + 1];
+        for (let r = gRAnc[t]; r <= rightEnd && takeR[t] < need; r++) {
           if (lisUsed[r] === 0) {
             lisUsed[r] = 1;
             takeR[t]++;
@@ -1044,26 +1172,27 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
       }
     }
 
-    const lStr = t === 0 ? g.c : actualBase + (takeL[t] << 1);
-    const rStr = t === G - 1 ? g.c : actualBase + (takeR[t] << 1);
-    let w = g.c;
+    const c = gC[t];
+    const lStr = t === 0 ? c : actualBase + (takeL[t] << 1);
+    const rStr = t === G - 1 ? c : actualBase + (takeR[t] << 1);
+    let w = c;
     if (lStr < w) w = lStr;
     if (rStr < w) w = rStr;
-    g.w = w;
+    gW[t] = w;
     totalLB += w;
   }
 
   const globalSlack = U - totalLB;
   const minFreeForSplit = ((globalSlack >> 1) << 1) + 1;
 
-  // Level-1 proven mandatory split points (each tracks gap index `t` right before the split!)
+  // Level-1 proven mandatory split points
   const splitA = [];
   const splitB = [];
   const splitGapIdx = [];
   if (minFreeForSplit <= lis) {
     for (let t = 0; t < G - 1; t++) {
-      const runStart = gaps[t].rightAnc;
-      const runEnd = gaps[t + 1].leftAnc;
+      const runStart = gRAnc[t];
+      const runEnd = gLAnc[t + 1];
       if (runEnd - runStart + 1 < minFreeForSplit) continue;
       let freeCount = 0;
       for (let r = runStart; r <= runEnd; r++) {
@@ -1088,35 +1217,32 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
   }
 
   if (splitA.length === 0) {
-    return myersExactPrunedFallback(aIds, n, bIds, m, U);
+    myersExactPrunedFallback(aIds, 0, n, bIds, 0, m, U);
+    return;
   }
 
-  // Level-2 local-slack refinement: inside each independent Level-1 chunk [gStart..gEnd],
-  // compute its exact localSlack = sum(g.c - g.w) and sub-split further!
-  // Proof: any paired non-LIS line in this chunk either has its other endpoint outside the
-  // mandatory chunk boundary (hence unmatchable inside the chunk, +1 unconditional edit) or
-  // inside the chunk (hence its crossing partner lies strictly inside the chunk).
-  const changes = [];
+  // Level-2 local-slack refinement & exact chunk solving
   let chunkStartA = 0;
   let chunkStartB = 0;
   let gStart = 0;
+  const numSplits = splitA.length;
 
-  for (let si = 0; si <= splitA.length; si++) {
-    const endA = si < splitA.length ? splitA[si] : n;
-    const endB = si < splitB.length ? splitB[si] : m;
-    const gEnd = si < splitGapIdx.length ? splitGapIdx[si] : G - 1;
+  for (let si = 0; si <= numSplits; si++) {
+    const endA = si < numSplits ? splitA[si] : n;
+    const endB = si < numSplits ? splitB[si] : m;
+    const gEnd = si < numSplits ? splitGapIdx[si] : G - 1;
 
     if (gEnd > gStart && (endA - chunkStartA) + (endB - chunkStartB) > 120) {
       let localSlack = 0;
-      for (let t = gStart; t <= gEnd; t++) localSlack += gaps[t].c - gaps[t].w;
+      for (let t = gStart; t <= gEnd; t++) localSlack += gC[t] - gW[t];
       const localMinFree = ((localSlack >> 1) << 1) + 1;
 
       if (localMinFree < minFreeForSplit) {
         let subStartA = chunkStartA;
         let subStartB = chunkStartB;
         for (let t = gStart; t < gEnd; t++) {
-          const runStart = gaps[t].rightAnc;
-          const runEnd = gaps[t + 1].leftAnc;
+          const runStart = gRAnc[t];
+          const runEnd = gLAnc[t + 1];
           if (runEnd - runStart + 1 < localMinFree) continue;
           let freeCount = 0;
           for (let r = runStart; r <= runEnd; r++) {
@@ -1130,7 +1256,7 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
                 if (seen === target) {
                   const sa = ancA[r];
                   const sb = ancB[r];
-                  solveLeafChunk(aIds, bIds, subStartA, sa, subStartB, sb, changes);
+                  solveLeafChunk(aIds, bIds, subStartA, sa, subStartB, sb);
                   subStartA = sa + 1;
                   subStartB = sb + 1;
                   break;
@@ -1140,7 +1266,7 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
             }
           }
         }
-        solveLeafChunk(aIds, bIds, subStartA, endA, subStartB, endB, changes);
+        solveLeafChunk(aIds, bIds, subStartA, endA, subStartB, endB);
         chunkStartA = endA + 1;
         chunkStartB = endB + 1;
         gStart = gEnd + 1;
@@ -1148,29 +1274,10 @@ function solveMiddleExact(aIds, n, bIds, m, cntA, cntB, maxId) {
       }
     }
 
-    solveLeafChunk(aIds, bIds, chunkStartA, endA, chunkStartB, endB, changes);
+    solveLeafChunk(aIds, bIds, chunkStartA, endA, chunkStartB, endB);
     chunkStartA = endA + 1;
     chunkStartB = endB + 1;
     gStart = gEnd + 1;
-  }
-
-  return changes;
-}
-
-function solveLeafChunk(aIds, bIds, startA, endA, startB, endB, changes) {
-  const cn = endA - startA;
-  const cm = endB - startB;
-  if (cn <= 0 && cm <= 0) return;
-  if (cn + cm > 8000) {
-    const subA = aIds.subarray(startA, endA);
-    const subB = bIds.subarray(startB, endB);
-    const subChanges = myersExactPrunedFallback(subA, cn, subB, cm, cn + cm);
-    for (let k = 0; k < subChanges.length; k++) {
-      const sc = subChanges[k];
-      pushChange(changes, startA + sc.o, startB + sc.p, sc.dels, sc.ins);
-    }
-  } else {
-    myersExactChunk(aIds, bIds, startA, cn, startB, cm, changes);
   }
 }
 
@@ -1233,11 +1340,11 @@ export function run(input) {
   const midN = n - prefix - suffix;
   const midM = m - prefix - suffix;
 
-  let midChanges;
+  chLen = 0;
   if (midN === 0) {
-    midChanges = [{ o: 0, p: 0, dels: 0, ins: midM }];
+    pushChange(0, 0, 0, midM);
   } else if (midM === 0) {
-    midChanges = [{ o: 0, p: 0, dels: midN, ins: 0 }];
+    pushChange(0, 0, midN, 0);
   } else {
     const { aIds, bIds, cntA, cntB, maxId } = internLines(
       oldText,
@@ -1250,74 +1357,76 @@ export function run(input) {
       midN,
       midM,
     );
-    midChanges = solveMiddleExact(aIds, midN, bIds, midM, cntA, cntB, maxId);
+    solveMiddleExact(aIds, midN, bIds, midM, cntA, cntB, maxId);
   }
 
+  // Offset change runs by prefix, sum deleted/inserted, and identify hunk boundaries
   let deleted = 0;
   let inserted = 0;
-  const numChanges = midChanges.length;
-  for (let i = 0; i < numChanges; i++) {
-    const c = midChanges[i];
-    c.o += prefix;
-    c.p += prefix;
-    deleted += c.dels;
-    inserted += c.ins;
-  }
+  const numChanges = chLen;
+  const hunkStarts = [];
+  const hunkEnds = [];
 
-  const hunks = [];
   for (let i = 0; i < numChanges; i++) {
-    const c = midChanges[i];
-    const hLen = hunks.length;
-    if (hLen > 0) {
-      const h = hunks[hLen - 1];
-      const prev = h[h.length - 1];
-      if (c.o - (prev.o + prev.dels) <= 2 * CONTEXT) {
-        h.push(c);
-        continue;
-      }
+    const o = chO[i] + prefix;
+    const p = chP[i] + prefix;
+    const d = chDels[i];
+    const ins = chIns[i];
+    chO[i] = o;
+    chP[i] = p;
+    deleted += d;
+    inserted += ins;
+
+    if (i === 0 || o - (chO[i - 1] + chDels[i - 1]) > 2 * CONTEXT) {
+      hunkStarts.push(i);
+      if (i > 0) hunkEnds.push(i);
     }
-    hunks.push([c]);
   }
+  if (numChanges > 0) hunkEnds.push(numChanges);
 
-  const numHunks = hunks.length;
+  const numHunks = hunkStarts.length;
+  const oldBareIdx = n > 0 && oldText.charCodeAt(aEnds[n - 1] - 1) !== 10 ? n - 1 : -1;
+  const newBareIdx = m > 0 && newText.charCodeAt(bEnds[m - 1] - 1) !== 10 ? m - 1 : -1;
+
   const out = [`${FORMAT} old=${n} new=${m} hunks=${numHunks} deleted=${deleted} inserted=${inserted}\n`];
   for (let hi = 0; hi < numHunks; hi++) {
-    const h = hunks[hi];
-    const first = h[0];
-    const last = h[h.length - 1];
-    const oldStart = first.o > CONTEXT ? first.o - CONTEXT : 0;
-    const newStart = first.p - (first.o - oldStart);
-    const remOld = n - (last.o + last.dels);
+    const hs = hunkStarts[hi];
+    const he = hunkEnds[hi];
+    const firstO = chO[hs];
+    const firstP = chP[hs];
+    const lastIdx = he - 1;
+    const lastOEnd = chO[lastIdx] + chDels[lastIdx];
+    const lastPEnd = chP[lastIdx] + chIns[lastIdx];
+
+    const oldStart = firstO > CONTEXT ? firstO - CONTEXT : 0;
+    const newStart = firstP - (firstO - oldStart);
+    const remOld = n - lastOEnd;
     const after = remOld < CONTEXT ? remOld : CONTEXT;
-    const oldEnd = last.o + last.dels + after;
-    const newEnd = last.p + last.ins + after;
+    const oldEnd = lastOEnd + after;
+    const newEnd = lastPEnd + after;
+
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
-    for (let ci = 0; ci < h.length; ci++) {
-      const c = h[ci];
-      for (; at < c.o; at++) {
-        const s = aStarts[at];
-        const e = aEnds[at];
-        out.push(oldText.charCodeAt(e - 1) === 10 ? '=' + oldText.slice(s, e) : '=' + oldText.slice(s, e) + '\n%\n');
+    for (let ci = hs; ci < he; ci++) {
+      const co = chO[ci];
+      const cp = chP[ci];
+      const cd = chDels[ci];
+      const cins = chIns[ci];
+      for (; at < co; at++) {
+        out.push(at === oldBareIdx ? '=' + oldText.slice(aStarts[at], aEnds[at]) + '\n%\n' : '=' + oldText.slice(aStarts[at], aEnds[at]));
       }
-      for (let i = 0; i < c.dels; i++) {
-        const idx = c.o + i;
-        const s = aStarts[idx];
-        const e = aEnds[idx];
-        out.push(oldText.charCodeAt(e - 1) === 10 ? '-' + oldText.slice(s, e) : '-' + oldText.slice(s, e) + '\n%\n');
+      for (let i = 0; i < cd; i++) {
+        const idx = co + i;
+        out.push(idx === oldBareIdx ? '-' + oldText.slice(aStarts[idx], aEnds[idx]) + '\n%\n' : '-' + oldText.slice(aStarts[idx], aEnds[idx]));
       }
-      for (let i = 0; i < c.ins; i++) {
-        const idx = c.p + i;
-        const s = bStarts[idx];
-        const e = bEnds[idx];
-        out.push(newText.charCodeAt(e - 1) === 10 ? '+' + newText.slice(s, e) : '+' + newText.slice(s, e) + '\n%\n');
+      for (let i = 0; i < cins; i++) {
+        const idx = cp + i;
+        out.push(idx === newBareIdx ? '+' + newText.slice(bStarts[idx], bEnds[idx]) + '\n%\n' : '+' + newText.slice(bStarts[idx], bEnds[idx]));
       }
-      at = c.o + c.dels;
+      at = co + cd;
     }
     for (; at < oldEnd; at++) {
-      const s = aStarts[at];
-      const e = aEnds[at];
-      out.push(oldText.charCodeAt(e - 1) === 10 ? '=' + oldText.slice(s, e) : '=' + oldText.slice(s, e) + '\n%\n');
+      out.push(at === oldBareIdx ? '=' + oldText.slice(aStarts[at], aEnds[at]) + '\n%\n' : '=' + oldText.slice(aStarts[at], aEnds[at]));
     }
   }
   return out.join('');
