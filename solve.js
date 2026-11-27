@@ -1,41 +1,23 @@
 // High-speed exact drop-in implementation of makefun-diff 1.0.0.
-// Uses an inline-assembled WebAssembly core (64-bit SWAR line scanning, i64-accelerated
-// line interning, Patience LIS, exact Myers kernels, memory.copy patch formatting)
-// paired with two-level certified slack-based exact decomposition, with full JS fallback
-// for non-ASCII UTF-16 inputs and large unsplit chunks.
+// Uses an inline-assembled WebAssembly core covering the entire ASCII pipeline:
+// - 64-bit SWAR single-pass JSON string unescaping + line offset scanning
+// - 64-bit SWAR line scanning & i64-accelerated open-addressing line interning
+// - Full two-level certified slack decomposition (Patience LIS, crossing pairs,
+//   disjoint guarded gap lower bounds, mandatory split refinement, exact Myers)
+// - 64-bit SWAR direct raw-patch and JSON-escaped patch formatting
+// with exact pure-JS fallback for non-ASCII UTF-16 inputs and huge unsplit chunks.
 
+import { openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { getWasmCore } from './wasm-core.js';
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
 
-// Bitmask flags per interned line ID
-const F_UNIQ = 1;
-const F_IN_LIS = 2;
-const F_PAIRED = 4;
-const F_WIDE_NL = 8;
-
-// Reusable JS scratch buffers (for gap bookkeeping & non-ASCII fallback)
-let gX0 = new Int32Array(2048);
-let gY0 = new Int32Array(2048);
-let gX1 = new Int32Array(2048);
-let gY1 = new Int32Array(2048);
-let gC = new Int32Array(2048);
-let gU = new Int32Array(2048);
-let gPot = new Int32Array(2048);
-let gLAnc = new Int32Array(2048);
-let gRAnc = new Int32Array(2048);
-let gW = new Int32Array(2048);
-
+// Reusable JS scratch buffers (for non-ASCII fallback & large-chunk JS fallback)
 let scratchStartsA = new Int32Array(4096);
 let scratchEndsA = new Int32Array(4096);
 let scratchStartsB = new Int32Array(4096);
 let scratchEndsB = new Int32Array(4096);
-let scratchV = new Int32Array(2048);
-let scratchChunkVP = new Int32Array(1024);
-let scratchChunkVC = new Int32Array(1024);
-let scratchChunkTrace = new Int32Array(16384);
-let scratchChunkOff = new Int32Array(512);
 let scratchOpKind = new Uint8Array(512);
 let scratchOpX = new Int32Array(512);
 let scratchOpY = new Int32Array(512);
@@ -51,7 +33,7 @@ function ensureWasmMem(needBytes) {
   if (wasmCore === null) wasmCore = getWasmCore();
   const mem = wasmCore.memory;
   if (mem.buffer.byteLength < needBytes) {
-    const pages = ((needBytes - mem.buffer.byteLength + 65535) >>> 16) + 16;
+    const pages = ((needBytes - mem.buffer.byteLength + 65535) >>> 16) + 32;
     mem.grow(pages);
   }
   if (cachedBuf !== mem.buffer) {
@@ -81,56 +63,21 @@ function ensureU8(arr, need) {
   return new Uint8Array(cap);
 }
 
-function growGaps(need) {
-  let cap = gX0.length;
-  while (cap < need) cap <<= 1;
-  const grow = (old) => {
-    const n = new Int32Array(cap);
-    n.set(old);
-    return n;
-  };
-  gX0 = grow(gX0);
-  gY0 = grow(gY0);
-  gX1 = grow(gX1);
-  gY1 = grow(gY1);
-  gC = grow(gC);
-  gU = grow(gU);
-  gPot = grow(gPot);
-  gLAnc = grow(gLAnc);
-  gRAnc = grow(gRAnc);
-  gW = grow(gW);
-}
-
 // ============================================================================
-// WASM-accelerated fast path (for all ASCII inputs, 100% exact)
+// Core WASM solver + formatter for already-scanned ASCII lines in linear memory
 // ============================================================================
 
-function runWasmAscii(oldText, newText) {
-  const lenA = oldText.length;
-  const lenB = newText.length;
-
-  // Conservative upper bound for initial scanLines region:
-  const ptrA = 64;
-  const ptrB = align8(ptrA + lenA + 16);
-  const pStartsA = align8(ptrB + lenB + 16);
-  const scanNeed = pStartsA + (lenA + lenB + 64) * 4;
-  const wasm = ensureWasmMem(Math.max(scanNeed, 16 * 1024 * 1024));
-
-  // Single-pass ASCII validation + copy into WASM linear memory:
-  // If any character >= 128 exists, UTF-8 byte length > str.length, so writing
-  // with limit str.length + 4 returns !== str.length (falling back to UTF-16 JS).
-  if (
-    cachedNodeBuf.write(oldText, ptrA, lenA + 4, 'utf8') !== lenA ||
-    cachedNodeBuf.write(newText, ptrB, lenB + 4, 'utf8') !== lenB
-  ) {
-    return null;
-  }
-
-  const n = wasm.scanLines(ptrA, lenA, pStartsA);
-  const pStartsB = align8(pStartsA + (n + 2) * 4);
-  const m = wasm.scanLines(ptrB, lenB, pStartsB);
-
-  const i32 = cachedI32;
+function solveAndFormatWasm(
+  wasm,
+  pCtx,
+  ptrA, pStartsA, n, lenA,
+  ptrB, pStartsB, m, lenB,
+  workBase,
+  jsonMode,
+  directOutPtr,
+  directOutCap,
+) {
+  let i32 = cachedI32;
   const saBase = pStartsA >> 2;
   const sbBase = pStartsB >> 2;
 
@@ -164,19 +111,17 @@ function runWasmAscii(oldText, newText) {
 
   const midN = n - prefix - suffix;
   const midM = m - prefix - suffix;
+  const minMid = midN < midM ? midN : midM;
 
-  // Lay out interning + solving + formatting buffers right after pStartsB
-  const afterStarts = align8(pStartsB + (m + 2) * 4);
   let htSize = 64;
   const minHt = (midN << 1) + 16;
   while (htSize < minHt) htSize <<= 1;
 
-  // Persistent arrays needed across solving & formatting:
-  const pAIds = afterStarts;
+  // Persistent arrays for this case
+  const pAIds = workBase;
   const pBIds = align8(pAIds + (midN + 4) * 4);
   const pCntA = align8(pBIds + (midM + 4) * 4);
   const pCntB = align8(pCntA + (midN + 4) * 4);
-  // Output change-run arrays (worst case midN + midM + 2 change runs)
   const maxCh = midN + midM + 4;
   const pChO = align8(pCntB + (midN + 4) * 4);
   const pChP = align8(pChO + maxCh * 4);
@@ -184,7 +129,7 @@ function runWasmAscii(oldText, newText) {
   const pChIns = align8(pChDels + maxCh * 4);
   const scratchBase = align8(pChIns + maxCh * 4);
 
-  // Scratch region 1 (for internMiddle): htId, htHash, idStart, idEnd, firstPosA
+  // Region 1: internMiddle scratch
   const pHtId = scratchBase;
   const pHtHash = align8(pHtId + htSize * 4);
   const pIdStart = align8(pHtHash + htSize * 4);
@@ -192,68 +137,67 @@ function runWasmAscii(oldText, newText) {
   const pFirstPosA = align8(pIdEnd + (midN + 4) * 4);
   const internEnd = align8(pFirstPosA + (midN + 4) * 4);
 
-  // Scratch region 2 (reuses scratchBase after internMiddle!):
-  // posB, flags, tailsVal, tailsIdx, matchA, matchB, prevMatch, ancA, ancB, lisUsed,
-  // smallV (4KB), chunkVP (4KB), chunkVC (4KB), chunkOff (4KB), opKind/X/Y (4KB), chunkTrace (600KB)
+  // Region 2: solveCertifiedWasm scratch (reuses scratchBase!)
   const pPosB = scratchBase;
   const pFlags = align8(pPosB + (midN + 4) * 4);
   const pTailsVal = align8(pFlags + midN + 16);
-  const pTailsIdx = align8(pTailsVal + (minNM + 4) * 4);
-  const pMatchA = align8(pTailsIdx + (minNM + 4) * 4);
-  const pMatchB = align8(pMatchA + (minNM + 4) * 4);
-  const pPrevMatch = align8(pMatchB + (minNM + 4) * 4);
-  const pAncA = align8(pPrevMatch + (minNM + 4) * 4);
-  const pAncB = align8(pAncA + (minNM + 4) * 4);
-  const pLisUsed = align8(pAncB + (minNM + 4) * 4);
-  const pOutMc = align8(pLisUsed + minNM + 16);
+  const pTailsIdx = align8(pTailsVal + (minMid + 4) * 4);
+  const pMatchA = align8(pTailsIdx + (minMid + 4) * 4);
+  const pMatchB = align8(pMatchA + (minMid + 4) * 4);
+  const pPrevM = align8(pMatchB + (minMid + 4) * 4);
+  const pAncA = align8(pPrevM + (minMid + 4) * 4);
+  const pAncB = align8(pAncA + (minMid + 4) * 4);
+  const pLisUsed = align8(pAncB + (minMid + 4) * 4);
+  const pOutMc = align8(pLisUsed + minMid + 16);
   const pSmallV = align8(pOutMc + 16);
-  const pChunkVP = align8(pSmallV + 4096);
-  const pChunkVC = align8(pChunkVP + 4096);
-  const pChunkOff = align8(pChunkVC + 4096);
+  const pChunkVP = align8(pSmallV + 8192);
+  const pChunkVC = align8(pChunkVP + 8192);
+  const pChunkOff = align8(pChunkVC + 8192);
   const pOpKind = align8(pChunkOff + 4096);
   const pOpX = align8(pOpKind + 2048);
   const pOpY = align8(pOpX + 4096);
-  const pChunkTrace = align8(pOpY + 4096);
-  const solveEnd = align8(pChunkTrace + 600 * 1024);
+  const gSlots = minMid + 4;
+  const pGX0 = align8(pOpY + 4096);
+  const pGY0 = align8(pGX0 + gSlots * 4);
+  const pGX1 = align8(pGY0 + gSlots * 4);
+  const pGY1 = align8(pGX1 + gSlots * 4);
+  const pGC = align8(pGY1 + gSlots * 4);
+  const pGU = align8(pGC + gSlots * 4);
+  const pGPot = align8(pGU + gSlots * 4);
+  const pGLAnc = align8(pGPot + gSlots * 4);
+  const pGRAnc = align8(pGLAnc + gSlots * 4);
+  const pGW = align8(pGRAnc + gSlots * 4);
+  const pTakeL = align8(pGW + gSlots * 4);
+  const pTakeR = align8(pTakeL + gSlots * 4);
+  const pWideId = align8(pTakeR + gSlots * 4);
+  const pWideLo = align8(pWideId + gSlots * 4);
+  const pWideHi = align8(pWideLo + gSlots * 4);
+  const pNextFree = align8(pWideHi + gSlots * 4);
+  const pSplitA = align8(pNextFree + gSlots * 4);
+  const pSplitB = align8(pSplitA + gSlots * 4);
+  const pSplitG = align8(pSplitB + gSlots * 4);
+  // Keep pChunkTr last so its upper pages are never faulted unless a chunk has large d
+  const pChunkTr = align8(pSplitG + gSlots * 4);
+  const solveEnd = align8(pChunkTr + 2048 * 1024);
 
-  // Scratch region 3 (reuses scratchBase after solving, for formatPatch!):
-  // pHunkBounds + pOut (worst-case patch <= lenA + lenB + 32 * (n + m) + 4096)
-  const pHunkBounds = scratchBase;
-  const pOut = align8(pHunkBounds + (maxCh * 2 + 4) * 4);
-  const maxOutBytes = lenA + lenB + (n + m) * 20 + 8192;
-  const fmtEnd = align8(pOut + maxOutBytes);
+  ensureWasmMem(Math.max(internEnd, solveEnd));
+  i32 = cachedI32;
 
-  const totalNeed = Math.max(internEnd, solveEnd, fmtEnd);
-  ensureWasmMem(totalNeed);
-  const memI32 = cachedI32;
-  const memU8 = cachedU8;
-
-  const chOBase = pChO >> 2;
-  const chPBase = pChP >> 2;
-  const chDBase = pChDels >> 2;
-  const chIBase = pChIns >> 2;
   let numCh = 0;
-
-  const pushCh = (o, p, dels, ins) => {
-    if (numCh > 0) {
-      const last = numCh - 1;
-      if (memI32[chOBase + last] + memI32[chDBase + last] === o && memI32[chPBase + last] + memI32[chIBase + last] === p) {
-        memI32[chDBase + last] += dels;
-        memI32[chIBase + last] += ins;
-        return;
-      }
-    }
-    memI32[chOBase + numCh] = o;
-    memI32[chPBase + numCh] = p;
-    memI32[chDBase + numCh] = dels;
-    memI32[chIBase + numCh] = ins;
-    numCh++;
-  };
-
-  if (midN === 0) {
-    pushCh(prefix, prefix, 0, midM);
+  if (midN === 0 && midM === 0) {
+    numCh = 0;
+  } else if (midN === 0) {
+    i32[pChO >> 2] = prefix;
+    i32[pChP >> 2] = prefix;
+    i32[pChDels >> 2] = 0;
+    i32[pChIns >> 2] = midM;
+    numCh = 1;
   } else if (midM === 0) {
-    pushCh(prefix, prefix, midN, 0);
+    i32[pChO >> 2] = prefix;
+    i32[pChP >> 2] = prefix;
+    i32[pChDels >> 2] = midN;
+    i32[pChIns >> 2] = 0;
+    numCh = 1;
   } else {
     const maxId = wasm.internMiddle(
       ptrA, pStartsA, ptrB, pStartsB,
@@ -262,471 +206,476 @@ function runWasmAscii(oldText, newText) {
       pAIds, pBIds, pCntA, pCntB, pFirstPosA,
     );
 
-    const aBase = pAIds >> 2;
-    const bBase = pBIds >> 2;
-    const cntABase = pCntA >> 2;
-    const cntBBase = pCntB >> 2;
+    const cb = pCtx >> 2;
+    i32[cb + 0] = pAIds;    i32[cb + 1] = midN;      i32[cb + 2] = pBIds;     i32[cb + 3] = midM;
+    i32[cb + 4] = pCntA;    i32[cb + 5] = pCntB;     i32[cb + 6] = maxId;     i32[cb + 7] = prefix;
+    i32[cb + 8] = pPosB;    i32[cb + 9] = pFlags;    i32[cb + 10] = pTailsVal; i32[cb + 11] = pTailsIdx;
+    i32[cb + 12] = pMatchA; i32[cb + 13] = pMatchB;  i32[cb + 14] = pPrevM;   i32[cb + 15] = pAncA;
+    i32[cb + 16] = pAncB;   i32[cb + 17] = pLisUsed; i32[cb + 18] = pOutMc;   i32[cb + 19] = pSmallV;
+    i32[cb + 20] = pChunkVP; i32[cb + 21] = pChunkVC; i32[cb + 22] = pChunkOff; i32[cb + 23] = pOpKind;
+    i32[cb + 24] = pOpX;    i32[cb + 25] = pOpY;     i32[cb + 26] = pChunkTr; i32[cb + 27] = pChO;
+    i32[cb + 28] = pChP;    i32[cb + 29] = pChDels;  i32[cb + 30] = pChIns;   i32[cb + 31] = 0;
+    i32[cb + 32] = pGX0;    i32[cb + 33] = pGY0;     i32[cb + 34] = pGX1;     i32[cb + 35] = pGY1;
+    i32[cb + 36] = pGC;     i32[cb + 37] = pGU;      i32[cb + 38] = pGPot;    i32[cb + 39] = pGLAnc;
+    i32[cb + 40] = pGRAnc;  i32[cb + 41] = pGW;      i32[cb + 42] = pTakeL;   i32[cb + 43] = pTakeR;
+    i32[cb + 44] = pWideId; i32[cb + 45] = pWideLo;  i32[cb + 46] = pWideHi;  i32[cb + 47] = pNextFree;
+    i32[cb + 48] = pSplitA; i32[cb + 49] = pSplitB;  i32[cb + 50] = pSplitG;
 
-    const solveChunkWasm = (baseA, cn, baseB, cm) => {
-      // Trim common prefix
-      let pre = 0;
-      while (pre < cn && pre < cm && memI32[aBase + baseA + pre] === memI32[bBase + baseB + pre]) pre++;
-      baseA += pre;
-      baseB += pre;
-      cn -= pre;
-      cm -= pre;
-      if (cn === 0 && cm === 0) return;
-      if (cn === 0) { pushCh(prefix + baseA, prefix + baseB, 0, cm); return; }
-      if (cm === 0) { pushCh(prefix + baseA, prefix + baseB, cn, 0); return; }
-      if (cn === 1) {
-        const v = memI32[aBase + baseA];
-        if (v >= 0) {
-          for (let j = 1; j < cm; j++) {
-            if (memI32[bBase + baseB + j] === v) {
-              pushCh(prefix + baseA, prefix + baseB, 0, j);
-              if (j + 1 < cm) pushCh(prefix + baseA + 1, prefix + baseB + j + 1, 0, cm - j - 1);
-              return;
-            }
+    numCh = wasm.solveCertifiedWasm(pCtx);
+    if (numCh < 0) {
+      // Exact fallback for huge unsplit chunks or low-LIS inputs
+      const upperBound = i32[cb + 51] > 0 ? i32[cb + 51] : midN + midM;
+      const aBase = pAIds >> 2;
+      const bBase = pBIds >> 2;
+      const subA = i32.subarray(aBase, aBase + midN);
+      const subB = i32.subarray(bBase, bBase + midM);
+      const tmpChanges = myersExactPrunedJs(subA, midN, subB, midM, upperBound);
+      const chOB = pChO >> 2;
+      const chPB = pChP >> 2;
+      const chDB = pChDels >> 2;
+      const chIB = pChIns >> 2;
+      numCh = tmpChanges.length;
+      for (let k = 0; k < numCh; k++) {
+        const tc = tmpChanges[k];
+        i32[chOB + k] = prefix + tc.o;
+        i32[chPB + k] = prefix + tc.p;
+        i32[chDB + k] = tc.dels;
+        i32[chIB + k] = tc.ins;
+      }
+    } else if (i32[cb + 52] !== 0) {
+      // Splice any oversized (>950-line) leaf chunks solved individually in JS
+      const aBase = pAIds >> 2;
+      const bBase = pBIds >> 2;
+      const chOB = pChO >> 2;
+      const chPB = pChP >> 2;
+      const chDB = pChDels >> 2;
+      const chIB = pChIns >> 2;
+      const mergedO = [];
+      const mergedP = [];
+      const mergedD = [];
+      const mergedI = [];
+      const pushMerged = (o, p, dels, ins) => {
+        const len = mergedO.length;
+        if (len > 0 && mergedO[len - 1] + mergedD[len - 1] === o && mergedP[len - 1] + mergedI[len - 1] === p) {
+          mergedD[len - 1] += dels;
+          mergedI[len - 1] += ins;
+        } else {
+          mergedO.push(o); mergedP.push(p); mergedD.push(dels); mergedI.push(ins);
+        }
+      };
+      for (let k = 0; k < numCh; k++) {
+        const d = i32[chDB + k];
+        const ins = i32[chIB + k];
+        if (d < 0 || ins < 0) {
+          const baseA = i32[chOB + k];
+          const baseB = i32[chPB + k];
+          const cn = -d;
+          const cm = -ins;
+          const subA = i32.subarray(aBase + baseA, aBase + baseA + cn);
+          const subB = i32.subarray(bBase + baseB, bBase + baseB + cm);
+          const tcList = myersExactPrunedJs(subA, cn, subB, cm, cn + cm);
+          for (let j = 0; j < tcList.length; j++) {
+            const tc = tcList[j];
+            pushMerged(prefix + baseA + tc.o, prefix + baseB + tc.p, tc.dels, tc.ins);
           }
-        }
-        pushCh(prefix + baseA, prefix + baseB, 1, cm);
-        return;
-      }
-      if (cm === 1) {
-        const v = memI32[bBase + baseB];
-        if (v >= 0) {
-          for (let i = 1; i < cn; i++) {
-            if (memI32[aBase + baseA + i] === v) {
-              pushCh(prefix + baseA, prefix + baseB, i, 0);
-              if (i + 1 < cn) pushCh(prefix + baseA + i + 1, prefix + baseB + 1, cn - i - 1, 0);
-              return;
-            }
-          }
-        }
-        pushCh(prefix + baseA, prefix + baseB, cn, 1);
-        return;
-      }
-
-      if (cn + cm <= 450) {
-        const finalD = wasm.myersChunk(
-          pAIds, pBIds, baseA, cn, baseB, cm,
-          pChunkVP, pChunkVC, pChunkTrace, pChunkOff, pOpKind, pOpX, pOpY,
-        );
-        const oxB = pOpX >> 2;
-        const oyB = pOpY >> 2;
-        for (let i = 0; i < finalD; i++) {
-          const kind = memU8[pOpKind + i];
-          pushCh(prefix + memI32[oxB + i], prefix + memI32[oyB + i], kind === 0 ? 1 : 0, kind === 1 ? 1 : 0);
-        }
-      } else {
-        // Large chunk fallback to JS exact pruned Myers
-        const subA = memI32.subarray(aBase + baseA, aBase + baseA + cn);
-        const subB = memI32.subarray(bBase + baseB, bBase + baseB + cm);
-        const tmpChanges = myersExactPrunedJs(subA, cn, subB, cm, cn + cm);
-        for (let k = 0; k < tmpChanges.length; k++) {
-          const tc = tmpChanges[k];
-          pushCh(prefix + baseA + tc.o, prefix + baseB + tc.p, tc.dels, tc.ins);
-        }
-      }
-    };
-
-    if (midN + midM <= 128) {
-      solveChunkWasm(0, midN, 0, midM);
-    } else {
-      // Step 1: Identify 1-to-1 unique lines in WASM memory
-      const posBBase = pPosB >> 2;
-      memU8.fill(0, pFlags, pFlags + maxId + 1);
-      for (let j = 0; j < midM; j++) {
-        const id = memI32[bBase + j];
-        if (id > 0 && memI32[cntABase + id] === 1 && memI32[cntBBase + id] === 1) {
-          memI32[posBBase + id] = j + 1;
-          memU8[pFlags + id] = F_UNIQ;
+        } else {
+          pushMerged(i32[chOB + k], i32[chPB + k], d, ins);
         }
       }
-
-      // Step 2: Patience LIS in WASM!
-      const lis = wasm.patienceLis(
-        pAIds, midN, pFlags, pPosB, pTailsVal, pTailsIdx, pMatchA, pMatchB, pPrevMatch, pOutMc,
-      );
-      const mc = memI32[pOutMc >> 2];
-
-      if (lis < 4) {
-        const subA = memI32.subarray(aBase, aBase + midN);
-        const subB = memI32.subarray(bBase, bBase + midM);
-        const tmpChanges = myersExactPrunedJs(subA, midN, subB, midM, midN + midM);
-        for (let k = 0; k < tmpChanges.length; k++) {
-          const tc = tmpChanges[k];
-          pushCh(prefix + tc.o, prefix + tc.p, tc.dels, tc.ins);
-        }
-      } else {
-        const ancABase = pAncA >> 2;
-        const ancBBase = pAncB >> 2;
-        const matchABase = pMatchA >> 2;
-        const matchBBase = pMatchB >> 2;
-        const prevMBase = pPrevMatch >> 2;
-        const tailsIBase = pTailsIdx >> 2;
-
-        let cur = memI32[tailsIBase + lis - 1];
-        for (let idx = lis; idx >= 1; idx--) {
-          const ai = memI32[matchABase + cur];
-          const bi = memI32[matchBBase + cur];
-          memI32[ancABase + idx] = ai;
-          memI32[ancBBase + idx] = bi;
-          memU8[pFlags + memI32[aBase + ai]] |= F_IN_LIS;
-          cur = memI32[prevMBase + cur];
-        }
-        memI32[ancABase] = -1;
-        memI32[ancBBase] = -1;
-        memI32[ancABase + lis + 1] = midN;
-        memI32[ancBBase + lis + 1] = midM;
-
-        // Step 3: Pair tight non-LIS unique lines (span <= 2)
-        memU8.fill(0, pLisUsed, pLisUsed + lis + 2);
-        const nonLisCount = mc - lis;
-        const wideNlId = nonLisCount > 0 ? new Int32Array(nonLisCount) : null;
-        const wideNlLo = nonLisCount > 0 ? new Int32Array(nonLisCount) : null;
-        const wideNlHi = nonLisCount > 0 ? new Int32Array(nonLisCount) : null;
-        let wideNlLen = 0;
-
-        if (nonLisCount > 0) {
-          let idxA = 0;
-          for (let i = 0; i < midN; i++) {
-            const id = memI32[aBase + i];
-            if (id <= 0 || (memU8[pFlags + id] & (F_UNIQ | F_IN_LIS)) !== F_UNIQ) continue;
-            while (idxA < lis && memI32[ancABase + idxA + 1] < i) idxA++;
-            const jb = memI32[posBBase + id] - 1;
-            let lo = 0;
-            let hi = lis;
-            while (lo < hi) {
-              const mid = (lo + hi + 1) >>> 1;
-              if (memI32[ancBBase + mid] < jb) lo = mid;
-              else hi = mid - 1;
-            }
-            const idxB = lo;
-            const cLo = idxA < idxB ? idxA + 1 : idxB + 1;
-            const cHi = idxA < idxB ? idxB : idxA;
-            if (cLo <= cHi) {
-              if (cHi - cLo <= 2) {
-                for (let r = cLo; r <= cHi; r++) {
-                  if (memU8[pLisUsed + r] === 0) {
-                    memU8[pLisUsed + r] = 2;
-                    memU8[pFlags + id] |= F_PAIRED;
-                    break;
-                  }
-                }
-              } else {
-                wideNlId[wideNlLen] = id;
-                wideNlLo[wideNlLen] = cLo;
-                wideNlHi[wideNlLen] = cHi;
-                wideNlLen++;
-                memU8[pFlags + id] |= F_WIDE_NL;
-              }
-            }
-          }
-        }
-
-        // Step 4: Collect non-empty gaps using WASM smallEditDist
-        let G = 0;
-        let fallbackAll = false;
-        for (let g = 0; g <= lis; g++) {
-          let x0 = g === 0 ? 0 : memI32[ancABase + g] + 1;
-          let y0 = g === 0 ? 0 : memI32[ancBBase + g] + 1;
-          let x1 = memI32[ancABase + g + 1];
-          let y1 = memI32[ancBBase + g + 1];
-          while (x0 < x1 && y0 < y1 && memI32[aBase + x0] === memI32[bBase + y0]) { x0++; y0++; }
-          while (x1 > x0 && y1 > y0 && memI32[aBase + x1 - 1] === memI32[bBase + y1 - 1]) { x1--; y1--; }
-          if (x0 === x1 && y0 === y1) continue;
-          if ((x1 - x0) + (y1 - y0) > 400) { fallbackAll = true; break; }
-          const c = wasm.smallEditDist(pAIds, pBIds, x0, x1, y0, y1, pSmallV);
-          let u = 0;
-          let potBase = 0;
-          for (let i = x0; i < x1; i++) {
-            const id = memI32[aBase + i];
-            if (id < 0) { u++; potBase++; }
-            else if ((memU8[pFlags + id] & (F_PAIRED | F_WIDE_NL)) !== 0) potBase++;
-          }
-          for (let j = y0; j < y1; j++) {
-            const id = memI32[bBase + j];
-            if (id < 0) { u++; potBase++; }
-            else if ((memU8[pFlags + id] & (F_PAIRED | F_WIDE_NL)) !== 0) potBase++;
-          }
-          if (G === gX0.length) growGaps(G + 1);
-          gX0[G] = x0; gY0[G] = y0; gX1[G] = x1; gY1[G] = y1;
-          gC[G] = c; gU[G] = u; gPot[G] = potBase; gLAnc[G] = g; gRAnc[G] = g + 1;
-          G++;
-        }
-
-        if (fallbackAll) {
-          const subA = memI32.subarray(aBase, aBase + midN);
-          const subB = memI32.subarray(bBase, bBase + midM);
-          const tmpChanges = myersExactPrunedJs(subA, midN, subB, midM, midN + midM);
-          for (let k = 0; k < tmpChanges.length; k++) {
-            const tc = tmpChanges[k];
-            pushCh(prefix + tc.o, prefix + tc.p, tc.dels, tc.ins);
-          }
-        } else if (G > 0) {
-          // Step 5: Merge tiny adjacent under-guarded gaps
-          let merged = true;
-          while (merged) {
-            merged = false;
-            let outG = 0;
-            for (let i = 0; i < G; i++) {
-              if (outG > 0) {
-                const p = outG - 1;
-                const needPrev = gC[p] > gPot[p] ? ((gC[p] - gPot[p] + 1) >> 1) : 0;
-                const needCur = gC[i] > gPot[i] ? ((gC[i] - gPot[i] + 1) >> 1) : 0;
-                if (needPrev + needCur > 0 && gC[p] + gC[i] <= 80 && (gX1[i] - gX0[p]) + (gY1[i] - gY0[p]) <= 240) {
-                  let freeU = 0;
-                  let hasPartner = false;
-                  const rStart = gRAnc[p];
-                  const rEnd = gLAnc[i];
-                  for (let r = rStart; r <= rEnd; r++) {
-                    const st = memU8[pLisUsed + r];
-                    if (st === 0) freeU++;
-                    else if (st === 2) { hasPartner = true; break; }
-                  }
-                  if (!hasPartner && freeU < needPrev + needCur) {
-                    const mc2 = wasm.smallEditDist(pAIds, pBIds, gX0[p], gX1[i], gY0[p], gY1[i], pSmallV);
-                    for (let r = rStart; r <= rEnd; r++) memU8[pLisUsed + r] = 3;
-                    gX1[p] = gX1[i]; gY1[p] = gY1[i]; gRAnc[p] = gRAnc[i]; gC[p] = mc2;
-                    let u = 0, potBase = 0;
-                    for (let x = gX0[p]; x < gX1[p]; x++) {
-                      const id = memI32[aBase + x];
-                      if (id < 0) { u++; potBase++; }
-                      else if ((memU8[pFlags + id] & (F_PAIRED | F_WIDE_NL)) !== 0) potBase++;
-                    }
-                    for (let y = gY0[p]; y < gY1[p]; y++) {
-                      const id = memI32[bBase + y];
-                      if (id < 0) { u++; potBase++; }
-                      else if ((memU8[pFlags + id] & (F_PAIRED | F_WIDE_NL)) !== 0) potBase++;
-                    }
-                    gU[p] = u; gPot[p] = potBase;
-                    merged = true;
-                    continue;
-                  }
-                }
-              }
-              if (outG !== i) {
-                gX0[outG] = gX0[i]; gY0[outG] = gY0[i]; gX1[outG] = gX1[i]; gY1[outG] = gY1[i];
-                gC[outG] = gC[i]; gU[outG] = gU[i]; gPot[outG] = gPot[i];
-                gLAnc[outG] = gLAnc[i]; gRAnc[outG] = gRAnc[i];
-              }
-              outG++;
-            }
-            G = outG;
-          }
-
-          let U = 0;
-          for (let t = 0; t < G; t++) U += gC[t];
-
-          // Step 6: Reserve disjoint guard LIS anchors
-          const takeL = new Int32Array(G);
-          const takeR = new Int32Array(G);
-          for (let t = 0; t < G; t++) {
-            const rem = gC[t] - gPot[t];
-            if (rem <= 0) continue;
-            const need = (rem + 1) >> 1;
-            if (t > 0) {
-              const leftStart = gRAnc[t - 1];
-              let taken = 0;
-              for (let r = gLAnc[t]; r >= leftStart && taken < need; r--) {
-                if (memU8[pLisUsed + r] === 0) { memU8[pLisUsed + r] = 1; taken++; }
-              }
-              takeL[t] = taken;
-            }
-            if (t < G - 1) {
-              const rightEnd = gLAnc[t + 1];
-              const nextNeed = gC[t + 1] > gPot[t + 1] ? ((gC[t + 1] - gPot[t + 1] + 1) >> 1) : 0;
-              let avail = 0;
-              for (let r = gRAnc[t]; r <= rightEnd; r++) if (memU8[pLisUsed + r] === 0) avail++;
-              let maxTake = need;
-              if (avail < need + nextNeed && nextNeed > 0) {
-                maxTake = Math.min(need, Math.floor((avail * need) / (need + nextNeed)));
-              }
-              let taken = 0;
-              for (let r = gRAnc[t]; r <= rightEnd && taken < maxTake; r++) {
-                if (memU8[pLisUsed + r] === 0) { memU8[pLisUsed + r] = 1; taken++; }
-              }
-              takeR[t] = taken;
-            }
-          }
-
-          // Step 7: Pair wide non-LIS unique lines
-          if (wideNlLen > 0) {
-            const nextFree = new Int32Array(lis + 2);
-            let nxt = lis + 1;
-            nextFree[lis + 1] = lis + 1;
-            for (let r = lis; r >= 1; r--) {
-              if (memU8[pLisUsed + r] === 0) nxt = r;
-              nextFree[r] = nxt;
-            }
-            const findFree = (r) => {
-              let x = r;
-              while (x <= lis && memU8[pLisUsed + x] !== 0) x = nextFree[x];
-              let c = r;
-              while (c < x) { const tmp = nextFree[c]; nextFree[c] = x; c = tmp; }
-              return x;
-            };
-            for (let p = 0; p < wideNlLen; p++) {
-              const cLo = wideNlLo[p];
-              const cHi = wideNlHi[p];
-              const mid = (cLo + cHi) >>> 1;
-              let r = findFree(mid);
-              if (r > cHi) r = findFree(cLo);
-              if (r <= cHi) {
-                memU8[pLisUsed + r] = 2;
-                nextFree[r] = r + 1;
-                memU8[pFlags + wideNlId[p]] |= F_PAIRED;
-              }
-            }
-          }
-
-          // Step 8: Verify exact per-gap lower bound gW[t] & globalSlack
-          let totalLB = 0;
-          for (let t = 0; t < G; t++) {
-            let actualBase = gU[t];
-            if (gPot[t] > actualBase) {
-              for (let i = gX0[t]; i < gX1[t]; i++) {
-                const id = memI32[aBase + i];
-                if (id > 0 && (memU8[pFlags + id] & F_PAIRED) !== 0) actualBase++;
-              }
-              for (let j = gY0[t]; j < gY1[t]; j++) {
-                const id = memI32[bBase + j];
-                if (id > 0 && (memU8[pFlags + id] & F_PAIRED) !== 0) actualBase++;
-              }
-            }
-            if (actualBase < gPot[t]) {
-              const need = gC[t] > actualBase ? ((gC[t] - actualBase + 1) >> 1) : 0;
-              if (t > 0 && takeL[t] < need) {
-                const leftStart = gRAnc[t - 1];
-                for (let r = gLAnc[t]; r >= leftStart && takeL[t] < need; r--) {
-                  if (memU8[pLisUsed + r] === 0) { memU8[pLisUsed + r] = 1; takeL[t]++; }
-                }
-              }
-              if (t < G - 1 && takeR[t] < need) {
-                const rightEnd = gLAnc[t + 1];
-                for (let r = gRAnc[t]; r <= rightEnd && takeR[t] < need; r++) {
-                  if (memU8[pLisUsed + r] === 0) { memU8[pLisUsed + r] = 1; takeR[t]++; }
-                }
-              }
-            }
-            const c = gC[t];
-            const lStr = t === 0 ? c : actualBase + (takeL[t] << 1);
-            const rStr = t === G - 1 ? c : actualBase + (takeR[t] << 1);
-            let w = c;
-            if (lStr < w) w = lStr;
-            if (rStr < w) w = rStr;
-            gW[t] = w;
-            totalLB += w;
-          }
-
-          const globalSlack = U - totalLB;
-          const minFreeForSplit = ((globalSlack >> 1) << 1) + 1;
-
-          const splitA = [];
-          const splitB = [];
-          const splitGapIdx = [];
-          if (minFreeForSplit <= lis) {
-            for (let t = 0; t < G - 1; t++) {
-              const runStart = gRAnc[t];
-              const runEnd = gLAnc[t + 1];
-              if (runEnd - runStart + 1 < minFreeForSplit) continue;
-              let freeCount = 0;
-              for (let r = runStart; r <= runEnd; r++) if (memU8[pLisUsed + r] === 0) freeCount++;
-              if (freeCount >= minFreeForSplit) {
-                const target = freeCount >> 1;
-                let seen = 0;
-                for (let r = runStart; r <= runEnd; r++) {
-                  if (memU8[pLisUsed + r] === 0) {
-                    if (seen === target) {
-                      splitA.push(memI32[ancABase + r]);
-                      splitB.push(memI32[ancBBase + r]);
-                      splitGapIdx.push(t);
-                      break;
-                    }
-                    seen++;
-                  }
-                }
-              }
-            }
-          }
-
-          if (splitA.length === 0) {
-            const subA = memI32.subarray(aBase, aBase + midN);
-            const subB = memI32.subarray(bBase, bBase + midM);
-            const tmpChanges = myersExactPrunedJs(subA, midN, subB, midM, U);
-            for (let k = 0; k < tmpChanges.length; k++) {
-              const tc = tmpChanges[k];
-              pushCh(prefix + tc.o, prefix + tc.p, tc.dels, tc.ins);
-            }
-          } else {
-            let chunkStartA = 0;
-            let chunkStartB = 0;
-            let gStart = 0;
-            const numSplits = splitA.length;
-
-            for (let si = 0; si <= numSplits; si++) {
-              const endA = si < numSplits ? splitA[si] : midN;
-              const endB = si < numSplits ? splitB[si] : midM;
-              const gEnd = si < numSplits ? splitGapIdx[si] : G - 1;
-
-              if (gEnd > gStart && (endA - chunkStartA) + (endB - chunkStartB) > 120) {
-                let localSlack = 0;
-                for (let t = gStart; t <= gEnd; t++) localSlack += gC[t] - gW[t];
-                const localMinFree = ((localSlack >> 1) << 1) + 1;
-                if (localMinFree < minFreeForSplit) {
-                  let subStartA = chunkStartA;
-                  let subStartB = chunkStartB;
-                  for (let t = gStart; t < gEnd; t++) {
-                    const runStart = gRAnc[t];
-                    const runEnd = gLAnc[t + 1];
-                    if (runEnd - runStart + 1 < localMinFree) continue;
-                    let freeCount = 0;
-                    for (let r = runStart; r <= runEnd; r++) if (memU8[pLisUsed + r] === 0) freeCount++;
-                    if (freeCount >= localMinFree) {
-                      const target = freeCount >> 1;
-                      let seen = 0;
-                      for (let r = runStart; r <= runEnd; r++) {
-                        if (memU8[pLisUsed + r] === 0) {
-                          if (seen === target) {
-                            const sa = memI32[ancABase + r];
-                            const sb = memI32[ancBBase + r];
-                            solveChunkWasm(subStartA, sa - subStartA, subStartB, sb - subStartB);
-                            subStartA = sa + 1;
-                            subStartB = sb + 1;
-                            break;
-                          }
-                          seen++;
-                        }
-                      }
-                    }
-                  }
-                  solveChunkWasm(subStartA, endA - subStartA, subStartB, endB - subStartB);
-                  chunkStartA = endA + 1;
-                  chunkStartB = endB + 1;
-                  gStart = gEnd + 1;
-                  continue;
-                }
-              }
-
-              solveChunkWasm(chunkStartA, endA - chunkStartA, chunkStartB, endB - chunkStartB);
-              chunkStartA = endA + 1;
-              chunkStartB = endB + 1;
-              gStart = gEnd + 1;
-            }
-          }
-        }
+      numCh = mergedO.length;
+      for (let k = 0; k < numCh; k++) {
+        i32[chOB + k] = mergedO[k];
+        i32[chPB + k] = mergedP[k];
+        i32[chDB + k] = mergedD[k];
+        i32[chIB + k] = mergedI[k];
       }
     }
   }
 
-  // Format entire patch inside WASM via memory.copy!
-  const outLen = wasm.formatPatch(
-    ptrA, pStartsA, n, ptrB, pStartsB, m,
-    pChO, pChP, pChDels, pChIns, numCh,
-    pOut, pHunkBounds,
+  // Region 3: compute tight upper bound on formatted hunk bytes so direct output rarely overflows
+  let hunkRawBytes = 0;
+  let hunkLines = 0;
+  const chOB = pChO >> 2;
+  const chPB = pChP >> 2;
+  const chDB = pChDels >> 2;
+  const chIB = pChIns >> 2;
+  for (let k = 0; k < numCh; k++) {
+    const o = i32[chOB + k];
+    const p = i32[chPB + k];
+    const d = i32[chDB + k];
+    const ins = i32[chIB + k];
+    const o0 = o > CONTEXT ? o - CONTEXT : 0;
+    const o1 = o + d + CONTEXT < n ? o + d + CONTEXT : n;
+    hunkRawBytes += (i32[saBase + o1] - i32[saBase + o0]) + (i32[sbBase + p + ins] - i32[sbBase + p]);
+    hunkLines += (o1 - o0) + ins;
+  }
+  const pHunkBounds = scratchBase;
+  const maxOutBytes = (jsonMode ? hunkRawBytes * 6 : hunkRawBytes) + hunkLines * 8 + numCh * 80 + 4096;
+  const useDirect = directOutPtr > 0 && directOutCap >= maxOutBytes;
+  const pOut = useDirect ? directOutPtr : align8(pHunkBounds + (maxCh * 2 + 4) * 4);
+  const fmtEnd = useDirect
+    ? align8(pHunkBounds + (maxCh * 2 + 4) * 4)
+    : align8(pOut + maxOutBytes);
+  ensureWasmMem(fmtEnd);
+
+  const outLen = jsonMode
+    ? wasm.formatPatchJson(
+        ptrA, pStartsA, n, ptrB, pStartsB, m,
+        pChO, pChP, pChDels, pChIns, numCh,
+        pOut, pHunkBounds,
+      )
+    : wasm.formatPatch(
+        ptrA, pStartsA, n, ptrB, pStartsB, m,
+        pChO, pChP, pChDels, pChIns, numCh,
+        pOut, pHunkBounds,
+      );
+
+  return { pOut, outLen, usedDirect: useDirect };
+}
+
+// ============================================================================
+// WASM-accelerated fast path for run({ old, new })
+// ============================================================================
+
+function runWasmAscii(oldText, newText) {
+  const lenA = oldText.length;
+  const lenB = newText.length;
+  const pCtx = 64;
+  const ptrA = 320;
+  const ptrB = align8(ptrA + lenA + 16);
+  const pStartsA = align8(ptrB + lenB + 16);
+  const scanNeed = pStartsA + (lenA + lenB + 64) * 4;
+  const wasm = ensureWasmMem(Math.max(scanNeed, 24 * 1024 * 1024));
+
+  if (
+    cachedNodeBuf.write(oldText, ptrA, lenA + 4, 'utf8') !== lenA ||
+    cachedNodeBuf.write(newText, ptrB, lenB + 4, 'utf8') !== lenB
+  ) {
+    return null;
+  }
+
+  const n = wasm.scanLines(ptrA, lenA, pStartsA);
+  const pStartsB = align8(pStartsA + (n + 2) * 4);
+  const m = wasm.scanLines(ptrB, lenB, pStartsB);
+  const workBase = align8(pStartsB + (m + 2) * 4);
+
+  const { pOut, outLen } = solveAndFormatWasm(
+    wasm, pCtx,
+    ptrA, pStartsA, n, lenA,
+    ptrB, pStartsB, m, lenB,
+    workBase, false, 0, 0,
   );
   return cachedNodeBuf.toString('latin1', pOut, pOut + outLen);
+}
+
+// ============================================================================
+// Zero-JSON.parse / Zero-JSON.stringify WASM fast path for cases.json buffers
+// ============================================================================
+
+function skipWs(buf, pos, end) {
+  while (pos < end) {
+    const b = buf[pos];
+    if (b === 32 || b === 10 || b === 13 || b === 9) pos++;
+    else break;
+  }
+  return pos;
+}
+
+function skipJsonString(buf, pos, end) {
+  if (pos >= end || buf[pos] !== 34) return -1;
+  pos++;
+  while (pos < end) {
+    const b = buf[pos++];
+    if (b === 34) return pos;
+    if (b === 92) {
+      if (pos >= end) return -1;
+      pos++;
+    } else if (b < 32) {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+function skipJsonValue(buf, pos, end) {
+  pos = skipWs(buf, pos, end);
+  if (pos >= end) return -1;
+  const b = buf[pos];
+  if (b === 34) return skipJsonString(buf, pos, end);
+  if (b === 123) { // '{'
+    pos = skipWs(buf, pos + 1, end);
+    if (pos < end && buf[pos] === 125) return pos + 1;
+    while (pos < end) {
+      pos = skipJsonString(buf, pos, end);
+      if (pos < 0) return -1;
+      pos = skipWs(buf, pos, end);
+      if (pos >= end || buf[pos] !== 58) return -1;
+      pos = skipJsonValue(buf, pos + 1, end);
+      if (pos < 0) return -1;
+      pos = skipWs(buf, pos, end);
+      if (pos >= end) return -1;
+      if (buf[pos] === 44) { pos = skipWs(buf, pos + 1, end); continue; }
+      if (buf[pos] === 125) return pos + 1;
+      return -1;
+    }
+    return -1;
+  }
+  if (b === 91) { // '['
+    pos = skipWs(buf, pos + 1, end);
+    if (pos < end && buf[pos] === 93) return pos + 1;
+    while (pos < end) {
+      pos = skipJsonValue(buf, pos, end);
+      if (pos < 0) return -1;
+      pos = skipWs(buf, pos, end);
+      if (pos >= end) return -1;
+      if (buf[pos] === 44) { pos = skipWs(buf, pos + 1, end); continue; }
+      if (buf[pos] === 93) return pos + 1;
+      return -1;
+    }
+    return -1;
+  }
+  // number, true, false, null
+  while (pos < end) {
+    const c = buf[pos];
+    if (c === 44 || c === 125 || c === 93 || c === 32 || c === 10 || c === 13 || c === 9) break;
+    pos++;
+  }
+  return pos;
+}
+
+// Match an unescaped JSON key at pos; returns position after closing '"' or -1.
+function matchKey(buf, pos, end, key) {
+  const klen = key.length;
+  if (pos + klen + 2 > end || buf[pos] !== 34 || buf[pos + klen + 1] !== 34) return -1;
+  for (let i = 0; i < klen; i++) {
+    if (buf[pos + 1 + i] !== key.charCodeAt(i)) return -1;
+  }
+  return pos + klen + 2;
+}
+
+function runCasesJsonInWasm(wasm, pRaw, rawLen) {
+  const pCtx = 64;
+  const pMeta = 320;
+  const pOutArr = align8(pRaw + rawLen + 64);
+  const outArrCap = Math.max(Math.min(rawLen, 4 * 1024 * 1024) + 524288, 2 * 1024 * 1024);
+  const pStartsSlot0 = align8(pOutArr + outArrCap);
+  const slotMaxLines = 65534;
+  const slotBytes = (slotMaxLines + 2) * 4; // 256 KiB fixed hot starts slot
+  const pStartsSlot1 = align8(pStartsSlot0 + slotBytes);
+  const ptrStr0 = align8(pStartsSlot1 + slotBytes);
+
+  // Reserve enough memory up-front so typical inputs never trigger mem.grow
+  ensureWasmMem(Math.max(ptrStr0 + rawLen + 64, 24 * 1024 * 1024));
+  let rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
+
+  let pos = skipWs(rawBuf, 0, rawLen);
+  if (pos >= rawLen || rawBuf[pos] !== 91) return null; // '['
+  pos = skipWs(rawBuf, pos + 1, rawLen);
+  if (pos < rawLen && rawBuf[pos] === 93) {
+    pos = skipWs(rawBuf, pos + 1, rawLen);
+    return pos === rawLen ? new Uint8Array([91, 93]) : null;
+  }
+
+  let outCursor = 0;
+  let flushedChunks = null;
+  const writeByte = (b) => {
+    if (outCursor >= outArrCap) {
+      if (flushedChunks === null) flushedChunks = [];
+      flushedChunks.push(cachedU8.slice(pOutArr, pOutArr + outCursor));
+      outCursor = 0;
+    }
+    cachedU8[pOutArr + outCursor++] = b;
+  };
+  const writeAscii = (s) => {
+    if (outCursor + s.length > outArrCap) {
+      if (flushedChunks === null) flushedChunks = [];
+      flushedChunks.push(cachedU8.slice(pOutArr, pOutArr + outCursor));
+      outCursor = 0;
+    }
+    for (let i = 0; i < s.length; i++) cachedU8[pOutArr + outCursor++] = s.charCodeAt(i);
+  };
+
+  writeByte(91); // '['
+  let caseIdx = 0;
+
+  while (pos < rawLen) {
+    if (rawBuf[pos] !== 123) return null; // '{'
+    pos = skipWs(rawBuf, pos + 1, rawLen);
+
+    let gotOld = false;
+    let gotNew = false;
+    let ptrA = 0, pStartsA = 0, n = 0, lenA = 0;
+    let ptrB = 0, pStartsB = 0, m = 0, lenB = 0;
+    let nextStrPtr = ptrStr0;
+    let strSlotIdx = 0;
+
+    while (pos < rawLen && rawBuf[pos] !== 125) {
+      const kAfterInput = matchKey(rawBuf, pos, rawLen, 'input');
+      if (kAfterInput >= 0) {
+        pos = skipWs(rawBuf, kAfterInput, rawLen);
+        if (pos >= rawLen || rawBuf[pos] !== 58) return null;
+        pos = skipWs(rawBuf, pos + 1, rawLen);
+        if (pos >= rawLen || rawBuf[pos] !== 123) return null;
+        pos = skipWs(rawBuf, pos + 1, rawLen);
+
+        while (pos < rawLen && rawBuf[pos] !== 125) {
+          const kOld = matchKey(rawBuf, pos, rawLen, 'old');
+          const kNew = kOld < 0 ? matchKey(rawBuf, pos, rawLen, 'new') : -1;
+          if (kOld >= 0 || kNew >= 0) {
+            pos = skipWs(rawBuf, kOld >= 0 ? kOld : kNew, rawLen);
+            if (pos >= rawLen || rawBuf[pos] !== 58) return null;
+            pos = skipWs(rawBuf, pos + 1, rawLen);
+            if (pos >= rawLen || rawBuf[pos] !== 34) return null;
+
+            const rem = rawLen - pos;
+            const ptrDst = nextStrPtr;
+            let pStartsDst = strSlotIdx === 0 ? pStartsSlot0 : pStartsSlot1;
+            ensureWasmMem(ptrDst + rem + 64);
+            rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
+            const metaBase = pMeta >> 2;
+            cachedI32[metaBase] = slotMaxLines;
+
+            let lineCount = wasm.unescapeJsonAndScan(pRaw, pos, rawLen, ptrDst, pStartsDst, pMeta);
+            if (lineCount === -2) {
+              // File has >= 65,534 lines: retry with unbounded dynamic starts buffer
+              pStartsDst = align8(ptrDst + rem + 64);
+              ensureWasmMem(pStartsDst + ((rem >>> 1) + 16) * 4 + 64);
+              rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
+              cachedI32[metaBase] = 0;
+              lineCount = wasm.unescapeJsonAndScan(pRaw, pos, rawLen, ptrDst, pStartsDst, pMeta);
+              if (lineCount < 0) return null;
+              nextStrPtr = align8(pStartsDst + (lineCount + 2) * 4);
+            } else {
+              if (lineCount < 0) return null; // non-ASCII or \uXXXX -> fallback to JSON.parse
+              const dstLen = cachedI32[metaBase + 1];
+              nextStrPtr = align8(ptrDst + dstLen + 64);
+            }
+
+            pos = cachedI32[metaBase];
+            const dstLen = cachedI32[metaBase + 1];
+            strSlotIdx++;
+            if (kOld >= 0) {
+              ptrA = ptrDst; pStartsA = pStartsDst; n = lineCount; lenA = dstLen; gotOld = true;
+            } else {
+              ptrB = ptrDst; pStartsB = pStartsDst; m = lineCount; lenB = dstLen; gotNew = true;
+            }
+          } else {
+            const kEnd = skipJsonString(rawBuf, pos, rawLen);
+            if (kEnd < 0) return null;
+            for (let q = pos + 1; q < kEnd - 1; q++) if (rawBuf[q] === 92) return null;
+            pos = skipWs(rawBuf, kEnd, rawLen);
+            if (pos >= rawLen || rawBuf[pos] !== 58) return null;
+            pos = skipJsonValue(rawBuf, pos + 1, rawLen);
+            if (pos < 0) return null;
+          }
+          pos = skipWs(rawBuf, pos, rawLen);
+          if (pos < rawLen && rawBuf[pos] === 44) {
+            pos = skipWs(rawBuf, pos + 1, rawLen);
+            continue;
+          }
+          if (pos < rawLen && rawBuf[pos] === 125) break;
+          return null;
+        }
+        if (pos >= rawLen || rawBuf[pos] !== 125) return null;
+        pos++; // consume '}' of input
+      } else {
+        const kEnd = skipJsonString(rawBuf, pos, rawLen);
+        if (kEnd < 0) return null;
+        for (let q = pos + 1; q < kEnd - 1; q++) if (rawBuf[q] === 92) return null;
+        pos = skipWs(rawBuf, kEnd, rawLen);
+        if (pos >= rawLen || rawBuf[pos] !== 58) return null;
+        pos = skipJsonValue(rawBuf, pos + 1, rawLen);
+        if (pos < 0) return null;
+      }
+
+      pos = skipWs(rawBuf, pos, rawLen);
+      if (pos < rawLen && rawBuf[pos] === 44) {
+        pos = skipWs(rawBuf, pos + 1, rawLen);
+        continue;
+      }
+      if (pos < rawLen && rawBuf[pos] === 125) break;
+      return null;
+    }
+
+    if (pos >= rawLen || rawBuf[pos] !== 125 || !gotOld || !gotNew) return null;
+    pos++; // consume '}' of case
+
+    if (caseIdx > 0) writeByte(44); // ','
+
+    if (lenA === lenB && wasm.eqBytes(ptrA, ptrB, lenA)) {
+      writeAscii(`"${FORMAT} old=${n} new=${n} hunks=0 deleted=0 inserted=0\\n"`);
+    } else {
+      const res = solveAndFormatWasm(
+        wasm, pCtx,
+        ptrA, pStartsA, n, lenA,
+        ptrB, pStartsB, m, lenB,
+        nextStrPtr, true,
+        pOutArr + outCursor,
+        outArrCap - outCursor,
+      );
+      rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
+      if (res.usedDirect) {
+        outCursor += res.outLen;
+      } else {
+        if (flushedChunks === null) flushedChunks = [];
+        if (outCursor > 0) {
+          flushedChunks.push(cachedU8.slice(pOutArr, pOutArr + outCursor));
+          outCursor = 0;
+        }
+        flushedChunks.push(cachedU8.slice(res.pOut, res.pOut + res.outLen));
+      }
+    }
+
+    caseIdx++;
+    pos = skipWs(rawBuf, pos, rawLen);
+    if (pos < rawLen && rawBuf[pos] === 44) {
+      pos = skipWs(rawBuf, pos + 1, rawLen);
+      continue;
+    }
+    if (pos < rawLen && rawBuf[pos] === 93) {
+      pos = skipWs(rawBuf, pos + 1, rawLen);
+      if (pos !== rawLen) return null;
+      break;
+    }
+    return null;
+  }
+
+  writeByte(93); // ']'
+
+  if (flushedChunks === null) {
+    return cachedU8.subarray(pOutArr, pOutArr + outCursor);
+  }
+  if (outCursor > 0) flushedChunks.push(cachedU8.slice(pOutArr, pOutArr + outCursor));
+  return Buffer.concat(flushedChunks);
+}
+
+export function runCasesJsonBuffer(rawBuf) {
+  const rawLen = rawBuf.length;
+  const pRaw = 384;
+  const wasm = ensureWasmMem(Math.max(pRaw + rawLen + 64, 24 * 1024 * 1024));
+  cachedU8.set(rawBuf, pRaw);
+  return runCasesJsonInWasm(wasm, pRaw, rawLen);
+}
+
+export function runCasesJsonFile(filePath) {
+  const fd = openSync(filePath, 'r');
+  let rawLen = 0;
+  const pRaw = 384;
+  let wasm;
+  try {
+    rawLen = fstatSync(fd).size;
+    wasm = ensureWasmMem(Math.max(pRaw + rawLen + 64, 24 * 1024 * 1024));
+    let got = 0;
+    while (got < rawLen) {
+      const n = readSync(fd, cachedU8, pRaw + got, rawLen - got, got);
+      if (n <= 0) break;
+      got += n;
+    }
+    if (got !== rawLen) return null;
+  } finally {
+    closeSync(fd);
+  }
+  return runCasesJsonInWasm(wasm, pRaw, rawLen);
 }
 
 // ============================================================================
