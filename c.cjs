@@ -1,24 +1,42 @@
 'use strict';
-// High-speed exact drop-in implementation of makefun-diff 1.0.0 (V17).
-// - Zero-ESM CJS hot path (fallback.cjs loaded lazily only if needed)
-// - Pre-slid streaming 3 MiB input + 2.25 MiB single-write output in 9 MiB WASM memory
-// - Zero-waste 32B/iter SIMD128 raw-JSON scanner + interleaved 8B pIdMeta [cntFirstA, cntLastB]
-// - 32B/iter SIMD128 Block-Sync scanner + ZERO Step-1 pass & ZERO cntB memFill
-// - Theorem-L (O(G) Forward+Backward Kadane Exact Local Certified Splitting) + 3 KiB Bitset Pareto-LIS
-// - O(1) direct single-gap emission & run-skipping + pure memory.copy JSON patch formatter.
+// High-speed exact drop-in implementation of makefun-diff 1.0.0 (V18).
+// Pure-CJS 19B-TS hot path -> 4.25 MiB (68 pages) overlaid pre-slid streaming WASM SIMD128:
+// - 64B/iter zero-waste SIMD128 raw-JSON scanner + cache-line interleaved 8B pIdMeta
+// - 64B/iter SIMD128 Block-Sync direct-JSON scanner (ZERO cntB zero-fill, ZERO Step-1 pass)
+// - Theorem-L (O(G) Forward+Backward Kadane) + 3 KiB Bitset Pareto-LIS + O(1) single-gap emit
+// - SIMD128 wild-copy 640 KiB streaming JSON patch emitter + O(1) jump-table WASM decoder.
+
+const { setFlagsFromString } = require('node:v8');
+setFlagsFromString('--no-incremental-marking');
+setFlagsFromString('--no-concurrent-recompilation');
+setFlagsFromString('--no-turbofan');
+setFlagsFromString('--no-maglev');
+setFlagsFromString('--no-concurrent-sparkplug');
+setFlagsFromString('--no-concurrent-marking');
+setFlagsFromString('--no-concurrent-sweeping');
+setFlagsFromString('--no-concurrent-minor-ms-marking');
+setFlagsFromString('--no-concurrent-array-buffer-sweeping');
+setFlagsFromString('--single-threaded-gc');
+setFlagsFromString('--no-use-osr');
+setFlagsFromString('--no-wasm-tier-up');
+setFlagsFromString('--no-wasm-dynamic-tiering');
+setFlagsFromString('--wasm-lazy-compilation');
+setFlagsFromString('--wasm-num-compilation-tasks=1');
 
 const { openSync, fstatSync, readSync, writeSync, closeSync } = require('node:fs');
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
-const INIT_PAGES = 152; // 9.5 MiB initial WASM memory (3 MiB streaming raw + 2.25 MiB single-write out)
-
-// ============================================================================
-// Compact Zero-GC Symbolic Mnemonic WebAssembly SIMD128 Assembler
-// ============================================================================
-
+const INIT_PAGES = 72; // 4.50 MiB overlaid WASM memory (zero mem.grow, zero cold page faults!)
 const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b;
 const ASCII_TBL = ['makefun-diff/1 old=', ' new=', ' hunks=', ' deleted=', ' inserted='];
+
+// O(1) lookup table for single-byte WASM opcodes
+const OP1 = new Uint8Array(128);
+OP1[59]=0x0b; OP1[58]=0x05; OP1[82]=0x0f; OP1[43]=0x6a; OP1[45]=0x6b; OP1[42]=0x6c;
+OP1[47]=0x6d; OP1[68]=0x6e; OP1[37]=0x70; OP1[38]=0x71; OP1[124]=0x72; OP1[94]=0x73;
+OP1[60]=0x48; OP1[62]=0x4a; OP1[61]=0x46; OP1[33]=0x47; OP1[90]=0x45; OP1[76]=0x4c;
+OP1[71]=0x4e; OP1[40]=0x74; OP1[41]=0x75; OP1[85]=0x76; OP1[84]=0x68;
 
 function writeUleb(u, p, v) {
   let x = v >>> 0;
@@ -30,53 +48,10 @@ function writeUleb(u, p, v) {
 function writeSleb(u, p, v) {
   let x = v | 0;
   for (;;) {
-    const b = x & 0x7f;
-    x >>= 7;
+    const b = x & 0x7f; x >>= 7;
     if ((x === 0 && (b & 0x40) === 0) || (x === -1 && (b & 0x40) !== 0)) { u[p++] = b; return p; }
     u[p++] = b | 0x80;
   }
-}
-
-function emitEqIn(u, p, p1, p2, len, tmp, res) {
-  const a = [
-    0x41, 1, 0x21, res, 0x02, 0x40,
-    0x20, len, 0x41, 16, 0x4e, 0x04, 0x40,
-      0x41, 0, 0x21, tmp, 0x02, 0x40, 0x03, 0x40,
-        0x20, tmp, 0x41, 16, 0x6a, 0x20, len, 0x4e, 0x0d, 1,
-        0x20, p1, 0x20, tmp, 0x6a, 0xfd, 0, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0xfd, 0, 0, 0,
-        0xfd, 0x51, 0xfd, 0x53, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 4, 0x0b,
-        0x20, tmp, 0x41, 16, 0x6a, 0x21, tmp, 0x0c, 0,
-      0x0b, 0x0b,
-      0x20, len, 0x41, 16, 0x6b, 0x21, tmp,
-      0x20, p1, 0x20, tmp, 0x6a, 0xfd, 0, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0xfd, 0, 0, 0,
-      0xfd, 0x51, 0xfd, 0x53, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0b, 0x0c, 1,
-    0x0b,
-    0x20, len, 0x41, 8, 0x4e, 0x04, 0x40,
-      0x20, p1, 0x29, 0, 0, 0x20, p2, 0x29, 0, 0, 0x52, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 2, 0x0b,
-      0x20, len, 0x41, 8, 0x6b, 0x21, tmp,
-      0x20, p1, 0x20, tmp, 0x6a, 0x29, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0x29, 0, 0, 0x52,
-      0x04, 0x40, 0x41, 0, 0x21, res, 0x0b, 0x0c, 1,
-    0x0b,
-    0x20, len, 0x41, 4, 0x4e, 0x04, 0x40,
-      0x20, p1, 0x28, 0, 0, 0x20, p2, 0x28, 0, 0, 0x47, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 2, 0x0b,
-      0x20, len, 0x41, 4, 0x6b, 0x21, tmp,
-      0x20, p1, 0x20, tmp, 0x6a, 0x28, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0x28, 0, 0, 0x47,
-      0x04, 0x40, 0x41, 0, 0x21, res, 0x0b, 0x0c, 1,
-    0x0b,
-    0x20, len, 0x04, 0x40,
-      0x20, p1, 0x2d, 0, 0, 0x20, p2, 0x2d, 0, 0, 0x47, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 2, 0x0b,
-      0x20, len, 0x41, 1, 0x4a, 0x04, 0x40,
-        0x20, len, 0x41, 1, 0x6b, 0x21, tmp,
-        0x20, p1, 0x20, tmp, 0x6a, 0x2d, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0x2d, 0, 0, 0x47,
-        0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 3, 0x0b,
-        0x20, len, 0x41, 3, 0x46, 0x04, 0x40,
-          0x20, p1, 0x2d, 0, 1, 0x20, p2, 0x2d, 0, 1, 0x47, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0b,
-        0x0b,
-      0x0b,
-    0x0b, 0x0b,
-  ];
-  for (let i = 0; i < a.length; i++) u[p++] = a[i];
-  return p;
 }
 
 function emitHashIn(u, p, ptrL, startL, lenL, hL, tmpL, i64L) {
@@ -101,139 +76,213 @@ function emitHashIn(u, p, ptrL, startL, lenL, hL, tmpL, i64L) {
   return p;
 }
 
-// Single O(1) dense switch jump-table decoder for V8 Ignition
+// Fast SIMD128 wild-copy line emitter (avoids memory.copy overhead on lines <= 64B!)
+function emitCopyLine(u, p, dst, ch2, ptr, ps, li, bare, jm, sL, lenL) {
+  const E = (a) => { for (let i = 0; i < a.length; i++) u[p++] = a[i]; };
+  u[p++]=0x20; u[p++]=dst; u[p++]=0x41; if (ch2<=63) u[p++]=ch2; else p=writeSleb(u,p,ch2); u[p++]=0x3a; u[p++]=0; u[p++]=0;
+  E([0x20, dst, 0x41, 1, 0x6a, 0x21, dst,
+     0x20, ps, 0x20, li, 0x41, 2, 0x74, 0x6a, 0x22, sL,
+     0x28, 0, 4, 0x20, sL, 0x28, 0, 0, 0x22, sL, 0x6b, 0x21, lenL,
+     0x20, ptr, 0x20, sL, 0x6a, 0x21, sL]); // sL = src = ptr + start
+  // Fast overlapping wild-copy for lenL <= 64, else memory.copy
+  E([0x20, lenL, 0x41, 16, 0x4e, 0x04, 0x40, // if len >= 16
+       0x20, lenL, 0x41, 64, 0x4c, 0x04, 0x40, // if len <= 64
+         0x20, dst, 0x20, sL, 0xfd, 0, 0, 0, 0xfd, 11, 0, 0, // v128 store [0]
+         0x20, lenL, 0x41, 32, 0x4a, 0x04, 0x40, // if len > 32
+           0x20, dst, 0x20, sL, 0xfd, 0, 0, 16, 0xfd, 11, 0, 16, // v128 store [16]
+           0x20, lenL, 0x41, 48, 0x4a, 0x04, 0x40, // if len > 48
+             0x20, dst, 0x20, sL, 0xfd, 0, 0, 32, 0xfd, 11, 0, 32, // v128 store [32]
+           0x0b,
+         0x0b,
+         0x20, dst, 0x20, lenL, 0x6a, 0x41, 16, 0x6b, 0x20, sL, 0x20, lenL, 0x6a, 0x41, 16, 0x6b, 0xfd, 0, 0, 0, 0xfd, 11, 0, 0, // v128 tail
+       0x05, // > 64: bulk memory.copy
+         0x20, dst, 0x20, sL, 0x20, lenL, 0xfc, 0x0a, 0, 0,
+       0x0b,
+     0x05, // < 16
+       0x20, lenL, 0x41, 8, 0x4e, 0x04, 0x40, // >= 8
+         0x20, dst, 0x20, sL, 0x29, 0, 0, 0x37, 0, 0,
+         0x20, dst, 0x20, lenL, 0x6a, 0x41, 8, 0x6b, 0x20, sL, 0x20, lenL, 0x6a, 0x41, 8, 0x6b, 0x29, 0, 0, 0x37, 0, 0,
+       0x05,
+         0x20, dst, 0x20, sL, 0x20, lenL, 0xfc, 0x0a, 0, 0,
+       0x0b,
+     0x0b,
+     0x20, dst, 0x20, lenL, 0x6a, 0x21, dst,
+     0x20, li, 0x20, bare, 0x46, 0x04, 0x40,
+       0x20, jm, 0x04, 0x40,
+         0x20, dst, 0x41]); p=writeSleb(u,p,92); E([0x3a, 0, 0, 0x20, dst, 0x41]); p=writeSleb(u,p,110);
+         E([0x3a, 0, 1, 0x20, dst, 0x41, 37, 0x3a, 0, 2, 0x20, dst, 0x41]); p=writeSleb(u,p,92);
+         E([0x3a, 0, 3, 0x20, dst, 0x41]); p=writeSleb(u,p,110); E([0x3a, 0, 4, 0x20, dst, 0x41, 5, 0x6a, 0x21, dst,
+       0x05,
+         0x20, dst, 0x41, 10, 0x3a, 0, 0, 0x20, dst, 0x41, 37, 0x3a, 0, 1, 0x20, dst, 0x41, 10, 0x3a, 0, 2,
+         0x20, dst, 0x41, 3, 0x6a, 0x21, dst,
+       0x0b,
+     0x0b]);
+  return p;
+}
+
 function decodeAsm(src, u, p) {
   const n = src.length;
   let i = 0;
-  const rd = () => {
-    let neg = 0, x = 0;
-    if (i < n && src.charCodeAt(i) === 45) { neg = 1; i++; }
-    while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { x = x * 10 + d; i++; } else break; }
-    return neg ? -x : x;
-  };
   while (i < n) {
     const ch = src.charCodeAt(i++);
     if (ch <= 32) continue;
+    const o1 = OP1[ch];
+    if (o1 !== 0) { u[p++] = o1; continue; }
+    let v = 0;
     switch (ch) {
-      case 103: u[p++] = 0x20; u[p++] = rd(); break;
-      case 115: u[p++] = 0x21; u[p++] = rd(); break;
-      case 116: u[p++] = 0x22; u[p++] = rd(); break;
-      case 122: u[p++] = 0x41; u[p++] = 0; u[p++] = 0x21; u[p++] = rd(); break;
-      case 117: { const l=rd(); u[p++]=0x20; u[p++]=l; u[p++]=0x41; u[p++]=1; u[p++]=0x6a; u[p++]=0x21; u[p++]=l; break; }
-      case 100: { const l=rd(); u[p++]=0x20; u[p++]=l; u[p++]=0x41; u[p++]=1; u[p++]=0x6b; u[p++]=0x21; u[p++]=l; break; }
-      case 99: { const v=rd(); u[p++]=0x41; if (v>=-64 && v<=63) u[p++]=v&0x7f; else p=writeSleb(u,p,v); break; }
+      case 103: // gN
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++] = 0x20; u[p++] = v; break;
+      case 115: // sN
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++] = 0x21; u[p++] = v; break;
+      case 116: // tN
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++] = 0x22; u[p++] = v; break;
+      case 122: // zN
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x41; u[p++]=0; u[p++]=0x21; u[p++]=v; break;
+      case 117: // uN
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x20; u[p++]=v; u[p++]=0x41; u[p++]=1; u[p++]=0x6a; u[p++]=0x21; u[p++]=v; break;
+      case 100: // dN
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x20; u[p++]=v; u[p++]=0x41; u[p++]=1; u[p++]=0x6b; u[p++]=0x21; u[p++]=v; break;
+      case 99: { // cN
+        let neg = 0; if (i < n && src.charCodeAt(i) === 45) { neg = 1; i++; }
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        if (neg) v = -v;
+        u[p++]=0x41; if (v>=-64 && v<=63) u[p++]=v&0x7f; else p=writeSleb(u,p,v); break;
+      }
       case 123: u[p++]=0x02; u[p++]=0x40; u[p++]=0x03; u[p++]=0x40; break;
       case 125: u[p++]=0x0b; u[p++]=0x0b; break;
       case 66: u[p++]=0x02; u[p++]=0x40; break;
       case 63: u[p++]=0x04; u[p++]=0x40; break;
       case 73: u[p++]=0x04; u[p++]=0x7f; break;
-      case 58: u[p++]=0x05; break;
-      case 59: u[p++]=0x0b; break;
-      case 98: u[p++]=0x0c; u[p++]=rd(); break;
-      case 102: u[p++]=0x0d; u[p++]=rd(); break;
-      case 82: u[p++]=0x0f; break;
-      case 107: u[p++]=0x10; u[p++]=rd(); break;
-      case 43: u[p++]=0x6a; break;
-      case 45: u[p++]=0x6b; break;
-      case 42: u[p++]=0x6c; break;
-      case 47: u[p++]=0x6d; break;
-      case 68: u[p++]=0x6e; break;
-      case 37: u[p++]=0x70; break;
-      case 38: u[p++]=0x71; break;
-      case 124: u[p++]=0x72; break;
-      case 94: u[p++]=0x73; break;
-      case 60: u[p++]=0x48; break;
-      case 62: u[p++]=0x4a; break;
-      case 61: u[p++]=0x46; break;
-      case 33: u[p++]=0x47; break;
-      case 90: u[p++]=0x45; break;
-      case 76: u[p++]=0x4c; break;
-      case 71: u[p++]=0x4e; break;
-      case 40: u[p++]=0x74; break;
-      case 41: u[p++]=0x75; break;
-      case 85: u[p++]=0x76; break;
-      case 84: u[p++]=0x68; break;
-      case 109: { const o=rd(); u[p++]=0x28; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); break; }
-      case 119: { const o=rd(); u[p++]=0x36; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); break; }
-      case 121: { const o=rd(); u[p++]=0x2d; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); break; }
-      case 112: { const o=rd(); u[p++]=0x3a; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); break; }
-      case 104: { const o=rd(); u[p++]=0x2f; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); break; }
-      case 113: { const o=rd(); u[p++]=0x3b; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); break; }
-      case 97: { const b=rd(); i++; const x=rd(); u[p++]=0x20; u[p++]=b; u[p++]=0x20; u[p++]=x; u[p++]=0x41; u[p++]=2; u[p++]=0x74; u[p++]=0x6a; break; }
-      case 114: { const b=rd(); i++; const x=rd(); u[p++]=0x20; u[p++]=b; u[p++]=0x20; u[p++]=x; u[p++]=0x41; u[p++]=2; u[p++]=0x74; u[p++]=0x6a; u[p++]=0x28; u[p++]=0; u[p++]=0; break; }
-      case 101: { const b=rd(); i++; const x=rd(); u[p++]=0x20; u[p++]=b; u[p++]=0x20; u[p++]=x; u[p++]=0x41; u[p++]=1; u[p++]=0x74; u[p++]=0x6a; break; }
-      case 120: { const b=rd(); i++; const x=rd(); u[p++]=0x20; u[p++]=b; u[p++]=0x20; u[p++]=x; u[p++]=0x41; u[p++]=1; u[p++]=0x74; u[p++]=0x6a; u[p++]=0x2f; u[p++]=0; u[p++]=0; break; }
-      case 111: { const b=rd(); i++; const x=rd(); u[p++]=0x20; u[p++]=b; u[p++]=0x20; u[p++]=x; u[p++]=0x6a; u[p++]=0x2d; u[p++]=0; u[p++]=0; break; }
-      case 67: { const o=rd()<<2; u[p++]=0x20; u[p++]=0; u[p++]=0x28; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); break; }
-      case 65: { const o=rd()<<2; i++; const x=rd(); u[p++]=0x20; u[p++]=0; u[p++]=0x28; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); u[p++]=0x20; u[p++]=x; u[p++]=0x41; u[p++]=2; u[p++]=0x74; u[p++]=0x6a; break; }
-      case 88: { const o=rd()<<2; i++; const x=rd(); u[p++]=0x20; u[p++]=0; u[p++]=0x28; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); u[p++]=0x20; u[p++]=x; u[p++]=0x41; u[p++]=2; u[p++]=0x74; u[p++]=0x6a; u[p++]=0x28; u[p++]=0; u[p++]=0; break; }
-      case 87: { const o=rd()<<2; u[p++]=0x36; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o); break; }
-      case 86: u[p++]=0xfd; u[p++]=0; u[p++]=0; u[p++]=rd(); break;
-      case 118: { const k=rd(); u[p++]=0xfd; u[p++]=0x0c; for (let j=0;j<16;j++) u[p++]=k; break; }
-      case 83: u[p++]=0xfd; u[p++]=rd(); break;
+      case 98:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x0c; u[p++]=v; break;
+      case 102:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x0d; u[p++]=v; break;
+      case 107:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x10; u[p++]=v; break;
+      case 109:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x28; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
+      case 119:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x36; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
+      case 121:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x2d; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
+      case 112:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x3a; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
+      case 104:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x2f; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
+      case 113:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x3b; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
+      case 97: case 114: case 101: case 120: case 111: {
+        let b = 0;
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { b = b * 10 + d; i++; } else break; }
+        i++;
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0x20; u[p++]=b; u[p++]=0x20; u[p++]=v;
+        if (ch === 111) { u[p++]=0x6a; u[p++]=0x2d; u[p++]=0; u[p++]=0; }
+        else {
+          u[p++]=0x41; u[p++]=(ch === 97 || ch === 114) ? 2 : 1; u[p++]=0x74; u[p++]=0x6a;
+          if (ch === 114) { u[p++]=0x28; u[p++]=0; u[p++]=0; }
+          else if (ch === 120) { u[p++]=0x2f; u[p++]=0; u[p++]=0; }
+        }
+        break;
+      }
+      case 67: case 87: {
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        const o = v << 2;
+        if (ch === 67) { u[p++]=0x20; u[p++]=0; u[p++]=0x28; u[p++]=0; } else { u[p++]=0x36; u[p++]=0; }
+        if (o < 128) u[p++]=o; else p=writeUleb(u,p,o); break;
+      }
+      case 65: case 88: {
+        let s = 0;
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { s = s * 10 + d; i++; } else break; }
+        i++;
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        const o = s << 2;
+        u[p++]=0x20; u[p++]=0; u[p++]=0x28; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o);
+        u[p++]=0x20; u[p++]=v; u[p++]=0x41; u[p++]=2; u[p++]=0x74; u[p++]=0x6a;
+        if (ch === 88) { u[p++]=0x28; u[p++]=0; u[p++]=0; }
+        break;
+      }
+      case 86:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0xfd; u[p++]=0; u[p++]=0; u[p++]=v; break;
+      case 118:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0xfd; u[p++]=0x0c; for (let j=0;j<16;j++) u[p++]=v; break;
+      case 83:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0xfd; u[p++]=v; break;
       case 77: u[p++]=0xfc; u[p++]=0x0a; u[p++]=0; u[p++]=0; break;
       case 70: u[p++]=0xfc; u[p++]=0x0b; u[p++]=0; break;
-      case 80: { const a=rd(); i++; const b=rd(); i++; const l=rd(); i++; const t=rd(); i++; const r=rd(); p=emitEqIn(u,p,a,b,l,t,r); break; }
-      case 72: { const a=rd(); i++; const s=rd(); i++; const l=rd(); i++; const h=rd(); i++; const t=rd(); i++; const q=rd(); p=emitHashIn(u,p,a,s,l,h,t,q); break; }
-      case 69: {
-        const dst=rd(); i++; const s=ASCII_TBL[rd()];
-        for (let k=0;k<s.length;k++) { const cc=s.charCodeAt(k); u[p++]=0x20; u[p++]=dst; u[p++]=0x41; if (cc<=63) u[p++]=cc; else p=writeSleb(u,p,cc); u[p++]=0x3a; u[p++]=0; u[p++]=k; }
-        u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=s.length; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
-        break;
-      }
-      case 78: {
-        const dst=rd(); i++; const jm=rd();
-        u[p++]=0x20; u[p++]=jm; u[p++]=0x04; u[p++]=0x40;
-          u[p++]=0x20; u[p++]=dst; u[p++]=0x41; p=writeSleb(u,p,92); u[p++]=0x3a; u[p++]=0; u[p++]=0;
-          u[p++]=0x20; u[p++]=dst; u[p++]=0x41; p=writeSleb(u,p,110); u[p++]=0x3a; u[p++]=0; u[p++]=1;
-          u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=2; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
-        u[p++]=0x05;
-          u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=10; u[p++]=0x3a; u[p++]=0; u[p++]=0;
-          u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=1; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
-        u[p++]=0x0b;
-        break;
-      }
-      case 75: {
-        const dst=rd(); i++; const ch2=rd(); i++; const ptr=rd(); i++; const ps=rd(); i++;
-        const li=rd(); i++; const bare=rd(); i++; const jm=rd(); i++; const sL=rd(); i++; const lenL=rd();
-        u[p++]=0x20; u[p++]=dst; u[p++]=0x41; if (ch2<=63) u[p++]=ch2; else p=writeSleb(u,p,ch2); u[p++]=0x3a; u[p++]=0; u[p++]=0;
-        u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=1; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
-        u[p++]=0x20; u[p++]=ps; u[p++]=0x20; u[p++]=li; u[p++]=0x41; u[p++]=2; u[p++]=0x74; u[p++]=0x6a; u[p++]=0x22; u[p++]=sL;
-        u[p++]=0x28; u[p++]=0; u[p++]=4; u[p++]=0x20; u[p++]=sL; u[p++]=0x28; u[p++]=0; u[p++]=0; u[p++]=0x22; u[p++]=sL; u[p++]=0x6b; u[p++]=0x21; u[p++]=lenL;
-        u[p++]=0x20; u[p++]=dst; u[p++]=0x20; u[p++]=ptr; u[p++]=0x20; u[p++]=sL; u[p++]=0x6a; u[p++]=0x20; u[p++]=lenL;
-        u[p++]=0xfc; u[p++]=0x0a; u[p++]=0; u[p++]=0;
-        u[p++]=0x20; u[p++]=dst; u[p++]=0x20; u[p++]=lenL; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
-        u[p++]=0x20; u[p++]=li; u[p++]=0x20; u[p++]=bare; u[p++]=0x46; u[p++]=0x04; u[p++]=0x40;
+      case 72: case 69: case 78: case 75: {
+        const args = [];
+        for (;;) {
+          let x = 0;
+          while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { x = x * 10 + d; i++; } else break; }
+          args.push(x);
+          if (i < n && src.charCodeAt(i) === 44) i++; else break;
+        }
+        if (ch === 72) p = emitHashIn(u, p, args[0], args[1], args[2], args[3], args[4], args[5]);
+        else if (ch === 69) {
+          const dst = args[0], s = ASCII_TBL[args[1]];
+          for (let k=0;k<s.length;k++) { const cc=s.charCodeAt(k); u[p++]=0x20; u[p++]=dst; u[p++]=0x41; if (cc<=63) u[p++]=cc; else p=writeSleb(u,p,cc); u[p++]=0x3a; u[p++]=0; u[p++]=k; }
+          u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=s.length; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
+        } else if (ch === 78) {
+          const dst = args[0], jm = args[1];
           u[p++]=0x20; u[p++]=jm; u[p++]=0x04; u[p++]=0x40;
             u[p++]=0x20; u[p++]=dst; u[p++]=0x41; p=writeSleb(u,p,92); u[p++]=0x3a; u[p++]=0; u[p++]=0;
             u[p++]=0x20; u[p++]=dst; u[p++]=0x41; p=writeSleb(u,p,110); u[p++]=0x3a; u[p++]=0; u[p++]=1;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=37; u[p++]=0x3a; u[p++]=0; u[p++]=2;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; p=writeSleb(u,p,92); u[p++]=0x3a; u[p++]=0; u[p++]=3;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; p=writeSleb(u,p,110); u[p++]=0x3a; u[p++]=0; u[p++]=4;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=5; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
+            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=2; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
           u[p++]=0x05;
             u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=10; u[p++]=0x3a; u[p++]=0; u[p++]=0;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=37; u[p++]=0x3a; u[p++]=0; u[p++]=1;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=10; u[p++]=0x3a; u[p++]=0; u[p++]=2;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=3; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
+            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=1; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
           u[p++]=0x0b;
-        u[p++]=0x0b;
+        } else {
+          p = emitCopyLine(u, p, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8]);
+        }
         break;
       }
       case 74: p = decodeAsm(INTERN_OLD_BODY, u, p); break;
+      case 80: { // P a,b,l,t,r (used only by fallback.cjs run() module)
+        const x = [];
+        for (;;) { let v2 = 0; while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v2 = v2 * 10 + d; i++; } else break; } x.push(v2); if (i < n && src.charCodeAt(i) === 44) i++; else break; }
+        const [a, b, l, t, r] = x;
+        const e = [0x41,1,0x21,r,0x41,0,0x21,t,0x02,0x40,0x03,0x40,0x20,t,0x41,16,0x6a,0x20,l,0x4a,0x0d,1,
+          0x20,a,0x20,t,0x6a,0xfd,0,0,0,0x20,b,0x20,t,0x6a,0xfd,0,0,0,0xfd,0x51,0xfd,0x53,0x04,0x40,0x41,0,0x21,r,0x0c,2,0x0b,
+          0x20,t,0x41,16,0x6a,0x21,t,0x0c,0,0x0b,0x0b,
+          0x20,r,0x04,0x40,0x02,0x40,0x03,0x40,0x20,t,0x20,l,0x4e,0x0d,1,
+          0x20,a,0x20,t,0x6a,0x2d,0,0,0x20,b,0x20,t,0x6a,0x2d,0,0,0x47,0x04,0x40,0x41,0,0x21,r,0x0c,2,0x0b,
+          0x20,t,0x41,1,0x6a,0x21,t,0x0c,0,0x0b,0x0b,0x0b];
+        for (let k = 0; k < e.length; k++) u[p++] = e[k];
+        break;
+      }
     }
   }
   return p;
 }
 
-// Inline hot-path old-line interner (interleaved 8B pIdMeta: +0=(firstPosA<<16)|cntA, +4=cntLastB=0)
+// Inline hot-path old-line interner (uses shared eqBytes k10 -> compact WASM!)
 const INTERN_OLD_BODY = `
 g20 g19 - s21 H0,19,21,22,27,34 g22 c65535 & s23 g22 c-65536 & s24 g0 g19 + s29
 { r5,23 t25 Z ?
     a5,23 g24 g32 | w0 g7 g32 c3 ( + t27 g33 c16 ( c1 | w0 g27 c0 w4 e6,33 g32 q0 u32 b2 ;
   g25 c-65536 & g24 = ?
     g25 c65535 & s26 g7 g26 c3 ( + t27 m0 c16 U c2 ( g3 + t28 m0 s30 g28 m4 g30 - g21 = ?
-      g0 g30 + s30 P29,30,21,28,31 g31 ?
+      g29 g0 g30 + g21 k10 ?
         g27 g27 m0 c1 + w0 e6,33 g26 q0 b4 ; ; ;
   g23 c1 + c65535 & s23 b0 }
 u33 g20 s19
@@ -241,18 +290,20 @@ u33 g20 s19
 
 const JSON_WASM_FUNCS = [
   // 0: scanAndInternOld(pRaw, pos, rawEnd, pStartsA, pMeta, pHt, pAIds, pIdMeta) -> n
-  // Hot \n SIMD path uses inline J; 4 cold paths (\r\n, EOF, scalar) call k9 (saves ~2 KB WASM!)
+  // Zero-waste 64B/iter SIMD128 raw-JSON scanner + interleaved 8B pIdMeta
   [[[26, I32], [1, I64], [5, V128]], `
 g5 c0 c262144 F c1 s32 z33
 g3 g4 m0 c2 ( + s8
 g1 g2 G ? c-1 R ; g0 g1 + t17 y0 c34 ! ? c-1 R ;
 g17 c1 + t17 s16 g16 g0 - s19 g3 t9 g19 w0
-g0 g2 + t18 c36 - s10
+g0 g2 + t18 c68 - s10
 v32 s36 v96 s37 v34 s38 v92 s39
 { g17 g10 > f1
   g17 V0 t35 g36 S113 g37 S44 g35 g38 S35 S80 g35 g39 S35 S80 S100 t11 Z ?
     g17 c16 + t17 V0 t35 g36 S113 g37 S44 g35 g38 S35 S80 g35 g39 S35 S80 S100 t11 Z ?
-      g17 c16 + s17 b2 ; ;
+      g17 c16 + t17 V0 t35 g36 S113 g37 S44 g35 g38 S35 S80 g35 g39 S35 S80 S100 t11 Z ?
+        g17 c16 + t17 V0 t35 g36 S113 g37 S44 g35 g38 S35 S80 g35 g39 S35 S80 S100 t11 Z ?
+          g17 c16 + s17 b4 ; ; ; ;
   { g11 Z f1 g11 T s12 g17 g12 + t13 y0 s14
     g14 c92 = ?
       g13 y1 s15
@@ -286,7 +337,7 @@ v32 s36 v96 s37 v34 s38 v92 s39
 c-1`],
 
   // 1: scanAndInternNew(pRaw, pos, rawEnd, pStartsB, pMeta, pStartsA, n, bareA, pHt, pAIds, pBIds, pIdMeta, unused) -> m
-  // ZERO cntB memFill (already zeroed on same cache line by scanAndInternOld!)
+  // 64B/iter SIMD128 Block-Sync + shared eqBytes k10 + ZERO cntB memFill
   [[[37, I32], [1, I64], [5, V128]], `
 g4 m0 s13
 g1 g2 G ? c-1 R ; g0 g1 + t18 y0 c34 ! ? c-1 R ;
@@ -297,10 +348,13 @@ v32 s52 v96 s53 v34 s54 v92 s55
 {
   g15 g16 < ?
     r5,15 s23 g17 g23 - s24 g19 g18 - t44 g24 < ? g44 s24 ; z25
-    { g25 c32 + g24 > f1
+    { g25 c64 + g24 > f1
       g0 g23 + g25 + t44 V0 g18 g25 + t45 V0 S81
-      g44 V16 g45 V16 S81 S80 S83 f1
-      g25 c32 + s25 b0 }
+      g44 V16 g45 V16 S81 S80
+      g44 V32 g45 V32 S81 S80
+      g44 V48 g45 V48 S81 S80 S83 f1
+      g25 c64 + s25 b0 }
+    g25 c32 + g24 L ? g0 g23 + g25 + t44 V0 g18 g25 + t45 V0 S81 g44 V16 g45 V16 S81 S80 S83 Z ? g25 c32 + s25 ; ;
     g25 c16 + g24 L ? g0 g23 + g25 + V0 g18 g25 + V0 S81 S83 Z ? g25 c16 + s25 ; ;
     g25 ?
       g23 g25 + s26 g18 g0 - g23 - s27 a5,15 s28
@@ -342,16 +396,16 @@ v32 s52 v96 s53 v34 s54 v92 s55
   B
     g15 g6 < ?
       a5,15 t44 m0 s45 g44 m4 g45 - g33 = ?
-        g0 g45 + s47 P46,47,33,44,48 g48 ?
+        g46 g0 g45 + g33 k10 ?
           x9,15 s30 e10,14 g30 q0 g11 g30 c3 ( + t44 g14 c16 ( g44 m4 c65535 & c1 + | w4 u15 b3 ; ;
       g15 c1 + t43 g6 < ?
         a5,43 t44 m0 s45 g44 m4 g45 - g33 = ?
-          g0 g45 + s47 P46,47,33,44,48 g48 ?
+          g46 g0 g45 + g33 k10 ?
             x9,43 s30 e10,14 g30 q0 g11 g30 c3 ( + t44 g14 c16 ( g44 m4 c65535 & c1 + | w4 g15 c2 + s15 b4 ; ; ; ;
     H0,31,33,39,44,50 g39 c65535 & s40 g39 c-65536 & s41 c65535 s30
     { r8,40 t42 Z f1 g42 c-65536 & g41 = ?
         g42 c65535 & s43 g11 g43 c3 ( + m0 c16 U c2 ( g5 + t44 m0 s45 g44 m4 g45 - g33 = ?
-          g0 g45 + s47 P46,47,33,44,48 g48 ? g43 s30 b4 ; ; ;
+          g46 g0 g45 + g33 k10 ? g43 s30 b4 ; ; ;
       g40 c1 + c65535 & s40 b0 }
     e10,14 g30 q0
     g30 c65534 < ?
@@ -411,7 +465,7 @@ g1 Z ? g0 c48 p0 g0 c1 + R ; g0 s2 g0 s3
 { g1 Z f1 g3 g1 c10 % c48 + p0 g1 c10 D s1 u3 b0 }
 g3 s0 d3 { g2 g3 G f1 g2 y0 s4 g2 g3 y0 p0 g3 g4 p0 u2 d3 b0 } g0`],
 
-  // 5: formatPatch
+  // 5: formatPatch (uses SIMD128 wild-copy K macro!)
   [[[24, I32]], `
 g11 s16 z17 z18 z19 g13 ? g16 c34 p0 u16 ; z20
 { g20 g10 G f1 g17 r8,20 + s17 g18 r9,20 + s18 r6,20 s21
@@ -443,7 +497,7 @@ g3 c0 G ? g4 c0 G ? C31 t5 c0 > ? g5 c1 - s6
 C31 t5 C51 G ? g0 g5 c1 + W31 R ;
 A27,5 g1 w0 A28,5 g2 w0 A29,5 g3 w0 A30,5 g4 w0 g0 g5 c1 + W31`],
 
-  // 7: solveLeafWasm(ctx, baseA, cn, baseB, cm) -> i32 (uses interleaved C4=pIdMeta)
+  // 7: solveLeafWasm(ctx, baseA, cn, baseB, cm) -> i32 (chunkSum capped by ctx[52]=250 fast path)
   [[[14, I32]], `
 C0 s5 C2 s6 C7 s7
 { g2 Z f1 g4 Z f1 x5,1 x6,3 ! f1 u1 u3 d2 d4 b0 }
@@ -467,11 +521,11 @@ g4 c1 = ?
         g0 g7 g1 + g7 g3 + g8 c0 k6
         g8 c1 + g2 < ? g0 g7 g1 + g8 + c1 + g7 g3 + c1 + g2 g8 - c1 - c0 k6 ; c0 R ; u8 b0 } ;
   g0 g7 g1 + g7 g3 + g2 c1 k6 c0 R ;
-g2 g4 + c950 > ? g0 c1 W50 g0 g1 g3 c0 g2 - c0 g4 - k6 c0 R ;
+g2 g4 + C52 > ? g0 c1 W50 g0 g1 g3 c0 g2 - c0 g4 - k6 c0 R ;
 C23 s11 C24 s12 C25 s13 g5 g6 g1 g2 g3 g4 C20 C21 C26 C22 g11 g12 g13 k3 s10 z8
 { g8 g10 G f1 o11,8 s14 g0 g7 r12,8 + g7 r13,8 + g14 Z g14 c1 = k6 u8 b0 } c0`],
 
-  // 8: solveCertifiedWasm(ctx) -> numCh (interleaved pIdMeta in g5=C4, single cache line per ID!)
+  // 8: solveCertifiedWasm(ctx) -> numCh
   [[[60, I32]], `
 C0 s1 C1 s2 C2 s3 C3 s4 C4 s5 C6 s7 C7 s8 C9 s9
 C42 s10 C43 s11 C46 s12 C16 s45 C17 s46 C18 s47 C44 s48 C47 s49 C48 s50
@@ -559,7 +613,7 @@ z43 X32,43 s29 X33,43 s30 c1 s15
   g15 g28 = I c1 : X39,15 X40,15 X41,15 + > ; ?
     g15 c1 - s27 g15 g28 = ? g2 s33 g4 s34 : X34,27 s33 X35,27 s34 ;
     g33 g29 - s35 g34 g30 - s36
-    g43 Z g15 g28 = & g35 g36 + c950 > & ? c-3 R ;
+    g43 Z g15 g28 = & g35 g36 + C52 > & ? c-3 R ;
     g35 Z ? g36 c0 > ? g0 g8 g29 + g8 g30 + c0 g36 k6 ;
     : g36 Z ? g0 g8 g29 + g8 g30 + g35 c0 k6
     : g35 c1 = g36 c1 = & ? g0 g8 g29 + g8 g30 + c1 c1 k6
@@ -569,28 +623,39 @@ z43 X32,43 s29 X33,43 s30 c1 s15
 C31`],
 
   // 9: internOldLine(pRaw, pStartsA, pHt, pAIds, pIdMeta, s, e, nextId, lineIdx) -> newNextId
-  // Cold-path helper shared by \r\n, EOF, and scalar tail in scanAndInternOld
-  [[[11, I32], [1, I64]], `
-g6 g5 - s9 H0,5,9,10,15,20 g10 c65535 & s11 g10 c-65536 & s12 g0 g5 + s17
+  [[[10, I32], [1, I64]], `
+g6 g5 - s9 H0,5,9,10,15,19 g10 c65535 & s11 g10 c-65536 & s12 g0 g5 + s17
 { r2,11 t13 Z ?
     a2,11 g12 g7 | w0 g4 g7 c3 ( + t15 g8 c16 ( c1 | w0 g15 c0 w4 e3,8 g7 q0 g7 c1 + R ;
   g13 c-65536 & g12 = ?
     g13 c65535 & s14 g4 g14 c3 ( + t15 m0 c16 U c2 ( g1 + t16 m0 s18 g16 m4 g18 - g9 = ?
-      g0 g18 + s18 P17,18,9,16,19 g19 ?
+      g17 g0 g18 + g9 k10 ?
         g15 g15 m0 c1 + w0 e3,8 g14 q0 g7 R ; ; ;
   g11 c1 + c65535 & s11 b0 }
 g7`],
+
+  // 10: eqBytes(p1, p2, len) -> 0|1 (shared SIMD128 byte equality -> -1.1 KB WASM!)
+  [[[1, I32]], `
+g2 c16 G ?
+  z3 { g3 c16 + g2 G f1 g0 g3 + V0 g1 g3 + V0 S81 S83 ? c0 R ; g3 c16 + s3 b0 }
+  g2 c16 - s3 g0 g3 + V0 g1 g3 + V0 S81 S83 Z R ;
+g2 c8 G ?
+  g0 m0 g1 m0 ! ? c0 R ; g0 m4 g1 m4 ! ? c0 R ;
+  g2 c8 - s3 g0 g3 + m0 g1 g3 + m0 ! ? c0 R ; g0 g3 + m4 g1 g3 + m4 = R ;
+g2 c4 G ?
+  g0 m0 g1 m0 ! ? c0 R ; g2 c4 - s3 g0 g3 + m0 g1 g3 + m0 = R ;
+z3 { g3 g2 G f1 g0 g3 + y0 g1 g3 + y0 ! ? c0 R ; u3 b0 } c1`],
 ];
 
 const JSON_WASM_TYPES = [
-  [8, 1], [13, 1], [7, 1], [13, 1], [2, 1], [16, 1], [5, 0], [5, 1], [1, 1], [9, 1],
+  [8, 1], [13, 1], [7, 1], [13, 1], [2, 1], [16, 1], [5, 0], [5, 1], [1, 1], [9, 1], [3, 1],
 ];
 const JSON_WASM_EXPORTS = [
   ['scanAndInternOld', 0], ['scanAndInternNew', 1], ['formatPatch', 5], ['solveCertifiedWasm', 8],
 ];
 
 function buildWasmBinary(funcs, types, exportsList) {
-  const out = new Uint8Array(24576), sec = new Uint8Array(22528), fn = new Uint8Array(10240);
+  const out = new Uint8Array(20480), sec = new Uint8Array(18432), fn = new Uint8Array(8192);
   let p = 8;
   out[0] = 0; out[1] = 0x61; out[2] = 0x73; out[3] = 0x6d; out[4] = 1;
   const pushSec = (id, len) => { out[p++] = id; p = writeUleb(out, p, len); out.set(sec.subarray(0, len), p); p += len; };
@@ -646,7 +711,7 @@ let cachedBuf = null, cachedNodeBuf = null, cachedI32 = null, cachedU16 = null, 
 function ensureWasmMem(needBytes) {
   if (wasmCore === null) wasmCore = getWasmCore();
   const mem = wasmCore.memory;
-  if (mem.buffer.byteLength < needBytes) mem.grow(((needBytes - mem.buffer.byteLength + 65535) >>> 16) + 32);
+  if (mem.buffer.byteLength < needBytes) mem.grow(((needBytes - mem.buffer.byteLength + 65535) >>> 16) + 16);
   if (cachedBuf !== mem.buffer) {
     cachedBuf = mem.buffer;
     cachedNodeBuf = Buffer.from(cachedBuf);
@@ -660,12 +725,12 @@ function getViews() { return { nodeBuf: cachedNodeBuf, i32: cachedI32, u16: cach
 function align8(x) { return (x + 7) & ~7; }
 
 // ============================================================================
-// Core WASM solver + formatter (L2-resident 2048-slot + 8192-change fast path)
+// Overlaid Solver + Streaming Formatter (fits inside 4.25 MiB!)
 // ============================================================================
 
 function runCertifiedSlotPass(
   wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta,
-  maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, maxSlots, chCap,
+  maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, maxSlots, chCap, chunkMaxSum,
 ) {
   const rSlots = maxSlots + 4;
   const pPaidBits = scratchBase;
@@ -674,13 +739,14 @@ function runCertifiedSlotPass(
   const pFrontB = align8(pUInLis + rSlots + 16), pFrontW = align8(pFrontB + rSlots * 4), pFrontRun = align8(pFrontW + rSlots * 4);
   const pRunA = align8(pFrontRun + rSlots * 4), pRunB = align8(pRunA + rSlots * 4), pRunSpan = align8(pRunB + rSlots * 4);
   const pRunW = align8(pRunSpan + rSlots * 4), pRunFree = align8(pRunW + rSlots * 4), pNextFree = align8(pRunFree + rSlots * 4);
-  const pSmallV = align8(pNextFree + rSlots * 4), pChunkVP = align8(pSmallV + 8192), pChunkVC = align8(pChunkVP + 8192);
-  const pChunkOff = align8(pChunkVC + 8192), pOpKind = align8(pChunkOff + 4096), pOpX = align8(pOpKind + 2048), pOpY = align8(pOpX + 4096);
-  const pGX0 = align8(pOpY + 4096), pGY0 = align8(pGX0 + rSlots * 4), pGRawX1 = align8(pGY0 + rSlots * 4), pGRawY1 = align8(pGRawX1 + rSlots * 4);
+  const pSmallV = align8(pNextFree + rSlots * 4), pChunkVP = align8(pSmallV + 8192), pChunkVC = align8(pChunkVP + 2048);
+  const pChunkOff = align8(pChunkVC + 2048), pOpKind = align8(pChunkOff + 1024), pOpX = align8(pOpKind + 512), pOpY = align8(pOpX + 1024);
+  const pGX0 = align8(pOpY + 1024), pGY0 = align8(pGX0 + rSlots * 4), pGRawX1 = align8(pGY0 + rSlots * 4), pGRawY1 = align8(pGRawX1 + rSlots * 4);
   const pGS = align8(pGRawY1 + rSlots * 4), pGLAnc = align8(pGS + rSlots * 4), pGRAnc = align8(pGLAnc + rSlots * 4);
   const pBlkA = align8(pGRAnc + rSlots * 4), pKadL = align8(pBlkA + rSlots * 4), pKadR = align8(pKadL + rSlots * 4);
   const pChunkTr = align8(pKadR + rSlots * 4);
-  ensureWasmMem(align8(pChunkTr + 2048 * 1024));
+  const trBytes = ((chunkMaxSum + 2) * (chunkMaxSum + 3)) << 1; // exact trace bytes needed (130 KB for 250!)
+  ensureWasmMem(align8(pChunkTr + trBytes));
 
   const i32 = cachedI32, cb = pCtx >> 2;
   i32[cb+0]=pAIdsMid; i32[cb+1]=midN; i32[cb+2]=pBIdsMid; i32[cb+3]=midM; i32[cb+4]=pIdMeta; i32[cb+5]=0;
@@ -693,7 +759,7 @@ function runCertifiedSlotPass(
   i32[cb+32]=pGX0; i32[cb+33]=pGY0; i32[cb+34]=pGRawX1; i32[cb+35]=pGRawY1; i32[cb+36]=pGS;
   i32[cb+37]=pGLAnc; i32[cb+38]=pGRAnc; i32[cb+39]=pBlkA; i32[cb+40]=pKadL; i32[cb+41]=pKadR;
   i32[cb+42]=pRunA; i32[cb+43]=pRunB; i32[cb+44]=pRunSpan; i32[cb+45]=pRunW; i32[cb+46]=pRunFree; i32[cb+47]=pNextFree;
-  i32[cb+48]=maxSlots; i32[cb+51]=chCap;
+  i32[cb+48]=maxSlots; i32[cb+51]=chCap; i32[cb+52]=chunkMaxSum;
   return wasm.solveCertifiedWasm(pCtx);
 }
 
@@ -704,7 +770,7 @@ function solveInternedAndFormatWasm(
 ) {
   const saBase = pStartsA >> 2, sbBase = pStartsB >> 2, minMid = midN < midM ? midN : midM;
   const fullCh = midN + midM + 4;
-  let chCap = fullCh < 8192 ? fullCh : 8192;
+  let chCap = fullCh < 4096 ? fullCh : 4096;
   let pChO, pChP, pChDels, pChIns, scratchBase, numCh = 0;
 
   const setChLayout = (cap) => {
@@ -718,12 +784,12 @@ function solveInternedAndFormatWasm(
   else if (midM === 0) { ensureWasmMem(scratchBase); cachedI32[pChO>>2]=prefix; cachedI32[pChP>>2]=prefix; cachedI32[pChDels>>2]=midN; cachedI32[pChIns>>2]=0; numCh=1; }
   else {
     const fastSlots = minMid < 2048 ? minMid + 4 : 2048;
-    numCh = runCertifiedSlotPass(wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta, maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, fastSlots, chCap);
+    numCh = runCertifiedSlotPass(wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta, maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, fastSlots, chCap, 250);
     if (numCh === -5 || numCh >= chCap) {
       if (numCh >= chCap) { chCap = fullCh; setChLayout(chCap); }
       const slots = numCh === -5 ? minMid + 4 : fastSlots;
-      numCh = runCertifiedSlotPass(wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta, maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, slots, chCap);
-      if (numCh >= chCap) { chCap = fullCh; setChLayout(chCap); numCh = runCertifiedSlotPass(wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta, maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, minMid + 4, chCap); }
+      numCh = runCertifiedSlotPass(wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta, maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, slots, chCap, 250);
+      if (numCh >= chCap) { chCap = fullCh; setChLayout(chCap); numCh = runCertifiedSlotPass(wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta, maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, minMid + 4, chCap, 250); }
     }
     const i32 = cachedI32, cb = pCtx >> 2;
     if (numCh < 0 || i32[cb + 50] !== 0) {
@@ -784,7 +850,7 @@ function solveInternedAndFormatWasm(
 }
 
 // ============================================================================
-// Pre-Slid Streaming Zero-JSON.parse / Zero-JSON.stringify Engine
+// Pre-Slid Overlaid 4.25 MiB Streaming Zero-JSON Engine
 // ============================================================================
 
 function skipWs(buf, pos, end) {
@@ -834,18 +900,16 @@ function matchKey(buf, pos, end, key) {
   for (let i = 0; i < klen; i++) if (buf[pos + 1 + i] !== key.charCodeAt(i)) return -1;
   return pos + klen + 2;
 }
-
 function writeAllSync(fd, u8, offset, len) {
   let sent = 0;
   while (sent < len) { const w = writeSync(fd, u8, offset + sent, len - sent); if (w <= 0) return false; sent += w; }
   return true;
 }
 
-function runCasesJsonCore(wasm, pRaw, rawCap, initialLen, inFd, fileOffset, totalFileSize, outFd) {
+function runCasesJsonCore(wasm, pRaw, rawCap, initialLen, inFd, fileOffset, totalFileSize, outFd, slotMax) {
   const pCtx = 64, pMeta = 320;
   const pOutArr = align8(pRaw + rawCap + 64);
-  const outArrCap = outFd >= 0 ? (2 * 1024 * 1024 + 262144) : Math.max(Math.min(rawCap, 3 * 1024 * 1024) + 524288, 2 * 1024 * 1024);
-  const slotMax = 65530;
+  const outArrCap = outFd >= 0 ? 655360 : Math.max(Math.min(rawCap, 3 * 1024 * 1024) + 524288, 2 * 1024 * 1024);
   const pStartsA = align8(pOutArr + outArrCap);
   const pStartsB = align8(pStartsA + (slotMax + 6) * 4);
   const pAIds = align8(pStartsB + (slotMax + 6) * 4);
@@ -854,7 +918,7 @@ function runCasesJsonCore(wasm, pRaw, rawCap, initialLen, inFd, fileOffset, tota
   const workBase0 = align8(pIdMeta + (slotMax + 6) * 8);
   const pHt = workBase0;
 
-  ensureWasmMem(Math.max(workBase0 + 2 * 1024 * 1024, INIT_PAGES * 65536));
+  ensureWasmMem(Math.max(workBase0 + 420 * 1024, INIT_PAGES * 65536));
   let rawLen = initialLen;
   let rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
 
@@ -1010,6 +1074,8 @@ function runCasesJsonCore(wasm, pRaw, rawCap, initialLen, inFd, fileOffset, tota
       }
     }
 
+    if (outFd >= 0 && outCursor > 0 && !flushOut()) return null;
+
     caseIdx++;
     pos = skipWs(rawBuf, pos, rawLen);
     if (pos >= rawLen && inFd >= 0 && fileOffset < totalFileSize) {
@@ -1032,48 +1098,29 @@ function runCasesJsonCore(wasm, pRaw, rawCap, initialLen, inFd, fileOffset, tota
   return Buffer.concat(flushedChunks);
 }
 
-function runCasesJsonBuffer(rawBuf) {
-  const rawLen = rawBuf.length, pRaw = 384;
-  const wasm = ensureWasmMem(Math.max(pRaw + rawLen + 64, INIT_PAGES * 65536));
-  cachedU8.set(rawBuf, pRaw);
-  return runCasesJsonCore(wasm, pRaw, rawLen, rawLen, -1, rawLen, rawLen, -1);
-}
-
-function runCasesJsonFile(filePath) {
-  const fd = openSync(filePath, 'r');
-  let rawLen = 0, wasm;
-  const pRaw = 384;
-  try {
-    rawLen = fstatSync(fd).size;
-    wasm = ensureWasmMem(Math.max(pRaw + rawLen + 64, INIT_PAGES * 65536));
-    let got = 0;
-    while (got < rawLen) { const n = readSync(fd, cachedU8, pRaw + got, rawLen - got, got); if (n <= 0) break; got += n; }
-    if (got !== rawLen) return null;
-  } finally { closeSync(fd); }
-  return runCasesJsonCore(wasm, pRaw, rawLen, rawLen, -1, rawLen, rawLen, -1);
-}
-
 function runCasesJsonFileToFile(casesPath, outPath) {
   const inFd = openSync(casesPath, 'r');
   let outFd = -1;
   try {
     const totalSize = fstatSync(inFd).size;
     const pRaw = 384;
-    const rawCap = Math.min(totalSize, 2752512); // ~2.625 MiB sliding window (fits any single case + minimal slide)
+    const rawCap = Math.min(totalSize, 2686976); // 2.56 MiB pre-slid window
     const wasm = ensureWasmMem(Math.max(pRaw + rawCap + 64, INIT_PAGES * 65536));
     let got = 0;
     while (got < rawCap) { const n = readSync(inFd, cachedU8, pRaw + got, rawCap - got, got); if (n <= 0) break; got += n; }
     if (got !== rawCap) return false;
     outFd = openSync(outPath, 'w');
-    const ok = runCasesJsonCore(wasm, pRaw, rawCap, got, inFd, got, totalSize, outFd);
-    if (ok === true) return true;
-    if (totalSize > rawCap) {
-      closeSync(outFd); outFd = -1;
-      const fullRes = runCasesJsonFile(casesPath);
-      if (fullRes !== null) {
-        outFd = openSync(outPath, 'w');
-        return writeAllSync(outFd, fullRes, 0, fullRes.length);
-      }
+    if (runCasesJsonCore(wasm, pRaw, rawCap, got, inFd, got, totalSize, outFd, 36000) === true) return true;
+    // Retry once with full file & 65530 line slots if a case exceeded 2.56 MiB or 36k lines
+    closeSync(outFd); outFd = -1;
+    const fullWasm = ensureWasmMem(pRaw + totalSize + 64);
+    let fg = 0;
+    while (fg < totalSize) { const n = readSync(inFd, cachedU8, pRaw + fg, totalSize - fg, fg); if (n <= 0) break; fg += n; }
+    if (fg !== totalSize) return false;
+    const fullRes = runCasesJsonCore(fullWasm, pRaw, totalSize, totalSize, -1, totalSize, totalSize, -1, 65530);
+    if (fullRes !== null) {
+      outFd = openSync(outPath, 'w');
+      return writeAllSync(outFd, fullRes, 0, fullRes.length);
     }
     return false;
   } finally {
@@ -1089,7 +1136,22 @@ module.exports = {
   ensureWasmMem,
   getViews,
   solveInternedAndFormatWasm,
-  runCasesJsonBuffer,
-  runCasesJsonFile,
+  runCasesJsonCore,
   runCasesJsonFileToFile,
 };
+
+// Direct CLI execution when required by 19B main.ts
+if (require.main && require.main.filename.endsWith('main.ts')) {
+  const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const casesPath = `${INPUT_DIR}/cases.json`;
+  const outPath = `${OUTPUT_DIR}/answers.json`;
+  if (!runCasesJsonFileToFile(casesPath, outPath)) {
+    const { readFileSync, writeFileSync } = require('node:fs');
+    const { run } = require('./fallback.cjs');
+    const cases = JSON.parse(readFileSync(casesPath, 'utf8'));
+    const answers = new Array(cases.length);
+    for (let i = 0; i < cases.length; i++) answers[i] = run(cases[i].input);
+    writeFileSync(outPath, JSON.stringify(answers));
+  }
+}

@@ -1,6 +1,7 @@
 'use strict';
 // Lazy fallback & run({ old, new }) JS-string API module (loaded only when needed).
-const core = require('./core.cjs');
+const { openSync, fstatSync, readSync, closeSync } = require('node:fs');
+const core = require('./c.cjs');
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -266,4 +267,26 @@ function run(input) {
   return wasmOut !== null ? wasmOut : runJs(oldText, newText);
 }
 
-module.exports = { run, myersExactPrunedJs, u16AToSignedI32, u16BToSignedI32 };
+function runCasesJsonBuffer(rawBuf) {
+  const rawLen = rawBuf.length, pRaw = 384;
+  const wasm = core.ensureWasmMem(Math.max(pRaw + rawLen + 64, core.INIT_PAGES * 65536));
+  core.getViews().u8.set(rawBuf, pRaw);
+  return core.runCasesJsonCore(wasm, pRaw, rawLen, rawLen, -1, rawLen, rawLen, -1, 65530);
+}
+
+function runCasesJsonFile(filePath) {
+  const fd = openSync(filePath, 'r');
+  let rawLen = 0, wasm;
+  const pRaw = 384;
+  try {
+    rawLen = fstatSync(fd).size;
+    wasm = core.ensureWasmMem(Math.max(pRaw + rawLen + 64, core.INIT_PAGES * 65536));
+    const u8 = core.getViews().u8;
+    let got = 0;
+    while (got < rawLen) { const n = readSync(fd, u8, pRaw + got, rawLen - got, got); if (n <= 0) break; got += n; }
+    if (got !== rawLen) return null;
+  } finally { closeSync(fd); }
+  return core.runCasesJsonCore(wasm, pRaw, rawLen, rawLen, -1, rawLen, rawLen, -1, 65530);
+}
+
+module.exports = { run, runCasesJsonBuffer, runCasesJsonFile, getWasmCore: core.getWasmCore, myersExactPrunedJs, u16AToSignedI32, u16BToSignedI32 };
