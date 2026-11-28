@@ -4,7 +4,9 @@
 [![rank](https://make.fun/badge/diff-speed-01-run-20261126/Aldii24/makefun-diff-speed/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 [![reward](https://make.fun/badge/diff-speed-01-run-20261126/Aldii24/makefun-diff-speed/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 
-High-speed exact drop-in implementation of `makefun-diff 1.0.0` powered by a 19-byte Pure-CJS entrypoint (`main.ts`) driving a zero-grow 3.875 MiB (62-page) overlaid pre-slid streaming WebAssembly SIMD128 engine: `trimSolveAndFormat` fuses prefix/suffix trimming, Theorem-L (`O(G)` forward+backward Kadane) exact local certified splitting, 3 KiB bitset Pareto-LIS, forward Myers, `O(1)` single-gap emission, and SIMD128 wild-copy JSON formatting directly into a 960 KiB output buffer overlaid over hot intern/solve buffers with zero cold pages; 64B/iter zero-waste SIMD128 scanning with inline `eqBytes` (`old`), 64B/iter SIMD128 Block-Sync with 8B interleaved `pIdMeta` (`new`), and zero-alloc single-buffer WASM bytecode emission.
+The Linux x86-64 driver uses a Node-API addon to diff memory-mapped JSON input. It indexes old lines with AVX2, verifies hash hits against the original bytes, and copies matching runs of line identifiers when the new text stays in sync. The edit search uses the same certified decomposition and Myers tie-break as the portable solver. Other platforms and unsupported input representations use the JavaScript/WebAssembly path.
+
+The addon can be rebuilt on x86-64 Linux with Node headers, WABT 1.0.42, SIMDe 0.8.2 and Clang or Zig. Set `WABT`, `SIMDE`, `NODE_INCLUDE` and `CC`, then run `sh build-native.sh`. WABT's runtime is copyright WebAssembly Community Group participants and is licensed under Apache-2.0. SIMDe's MIT license is included in `licenses/`.
 
 ## Run it
 
