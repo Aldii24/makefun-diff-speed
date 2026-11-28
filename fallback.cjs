@@ -70,7 +70,7 @@ let runHelperExports = null;
 function getRunHelpers() {
   if (runHelperExports !== null) return runHelperExports;
   const wc = core.getWasmCore();
-  const mod = new WebAssembly.Module(core.buildWasmBinary(RUN_WASM_FUNCS, RUN_WASM_TYPES, RUN_WASM_EXPORTS));
+  const mod = new WebAssembly.Module(core.buildWasmBinary(RUN_WASM_FUNCS, RUN_WASM_TYPES, RUN_WASM_EXPORTS, core.INIT_PAGES));
   runHelperExports = new WebAssembly.Instance(mod, { env: { mem: wc.memory } }).exports;
   return runHelperExports;
 }
@@ -91,6 +91,129 @@ function u16BToSignedI32(u16, start, len) {
   const out = new Int32Array(len);
   for (let i = 0; i < len; i++) { const v = u16[start + i]; out[i] = v >= 65534 ? -2 : v; }
   return out;
+}
+
+function skipWsJs(buf, pos, end) {
+  while (pos < end) { const b = buf[pos]; if (b === 32 || b === 10 || b === 13 || b === 9) pos++; else break; }
+  return pos;
+}
+function skipJsonString(buf, pos, end) {
+  if (pos >= end || buf[pos] !== 34) return -1;
+  pos++;
+  while (pos < end) { const b = buf[pos++]; if (b === 34) return pos; if (b === 92) { if (pos >= end) return -1; pos++; } else if (b < 32) return -1; }
+  return -1;
+}
+function skipJsonValue(buf, pos, end) {
+  pos = skipWsJs(buf, pos, end); if (pos >= end) return -1;
+  const b = buf[pos];
+  if (b === 34) return skipJsonString(buf, pos, end);
+  if (b === 123 || b === 91) {
+    const close = b === 123 ? 125 : 93;
+    pos = skipWsJs(buf, pos + 1, end); if (pos < end && buf[pos] === close) return pos + 1;
+    while (pos < end) {
+      if (b === 123) { pos = skipJsonString(buf, pos, end); if (pos < 0) return -1; pos = skipWsJs(buf, pos, end); if (pos >= end || buf[pos] !== 58) return -1; pos++; }
+      pos = skipJsonValue(buf, pos, end); if (pos < 0) return -1;
+      pos = skipWsJs(buf, pos, end); if (pos >= end) return -1;
+      if (buf[pos] === 44) { pos = skipWsJs(buf, pos + 1, end); continue; }
+      if (buf[pos] === close) return pos + 1;
+      return -1;
+    }
+    return -1;
+  }
+  while (pos < end) { const c = buf[pos]; if (c === 44 || c === 125 || c === 93 || c === 32 || c === 10 || c === 13 || c === 9) break; pos++; }
+  return pos;
+}
+
+function solveInternedAndFormatWasm(
+  wasm, pCtx, ptrA, pStartsA, n, ptrB, pStartsB, m,
+  prefix, suffix, midN, midM, maxId, pAIdsMid, pBIdsMid, pIdMeta,
+  workBase, jsonMode, oldBareIdx, newBareIdx, directOutPtr, directOutCap, fixedChBase, fixedHunkBounds,
+) {
+  let v = core.getViews();
+  const saBase = pStartsA >> 2, sbBase = pStartsB >> 2, minMid = midN < midM ? midN : midM;
+  const fullCh = midN + midM + 4;
+  let chCap = fullCh < 2560 ? fullCh : 2560;
+  let useFixed = fixedChBase > 0 && chCap <= 2560;
+  let pChO, pChP, pChDels, pChIns, scratchBase, numCh = 0;
+
+  const setChLayout = (cap, fixed) => {
+    useFixed = fixed;
+    if (fixed) {
+      pChO = fixedChBase; pChP = align8(pChO + cap * 4); pChDels = align8(pChP + cap * 4); pChIns = align8(pChDels + cap * 4);
+      scratchBase = workBase;
+    } else {
+      pChO = workBase; pChP = align8(pChO + cap * 4); pChDels = align8(pChP + cap * 4); pChIns = align8(pChDels + cap * 4);
+      scratchBase = align8(pChIns + cap * 4);
+    }
+  };
+  setChLayout(chCap, useFixed);
+
+  const runPass = (slots, cap) => {
+    core.packCtxLayout(pCtx, pIdMeta, maxId, scratchBase, pChO, pChP, pChDels, pChIns, slots, cap, 250, pAIdsMid, pBIdsMid, pStartsA, pStartsB, fixedHunkBounds || scratchBase, ptrA);
+    v = core.getViews();
+    const cb = pCtx >> 2;
+    v.i32[cb+0]=pAIdsMid; v.i32[cb+1]=midN; v.i32[cb+2]=pBIdsMid; v.i32[cb+3]=midM;
+    v.i32[cb+7]=prefix; v.i32[cb+8]=suffix;
+    return wasm.solveCertifiedWasm(pCtx);
+  };
+
+  if (midN === 0 && midM === 0) numCh = 0;
+  else if (midN === 0) { core.ensureWasmMem(scratchBase); v = core.getViews(); v.i32[pChO>>2]=prefix; v.i32[pChP>>2]=prefix; v.i32[pChDels>>2]=0; v.i32[pChIns>>2]=midM; numCh=1; }
+  else if (midM === 0) { core.ensureWasmMem(scratchBase); v = core.getViews(); v.i32[pChO>>2]=prefix; v.i32[pChP>>2]=prefix; v.i32[pChDels>>2]=midN; v.i32[pChIns>>2]=0; numCh=1; }
+  else {
+    const fastSlots = minMid < 2048 ? minMid + 4 : 2048;
+    numCh = runPass(fastSlots, chCap);
+    if (numCh === -5 || numCh >= chCap) {
+      if (numCh >= chCap) { chCap = fullCh; setChLayout(chCap, false); }
+      const slots = numCh === -5 ? minMid + 4 : fastSlots;
+      numCh = runPass(slots, chCap);
+      if (numCh >= chCap) { chCap = fullCh; setChLayout(chCap, false); numCh = runPass(minMid + 4, chCap); }
+    }
+    v = core.getViews();
+    const cb = pCtx >> 2;
+    if (numCh < 0 || v.i32[cb + 50] !== 0) {
+      if (numCh < 0) {
+        if (chCap < fullCh) { chCap = fullCh; setChLayout(chCap, false); core.ensureWasmMem(scratchBase); v = core.getViews(); }
+        const upperBound = v.i32[cb + 49] > 0 ? v.i32[cb + 49] : midN + midM;
+        const tmpChanges = myersExactPrunedJs(
+          u16AToSignedI32(v.u16, v.i32, pAIdsMid >> 1, midN, pIdMeta >> 2), midN,
+          u16BToSignedI32(v.u16, pBIdsMid >> 1, midM), midM, upperBound,
+        );
+        const chOB = pChO>>2, chPB = pChP>>2, chDB = pChDels>>2, chIB = pChIns>>2;
+        numCh = tmpChanges.length;
+        for (let k = 0; k < numCh; k++) { const tc = tmpChanges[k]; v.i32[chOB+k]=prefix+tc.o; v.i32[chPB+k]=prefix+tc.p; v.i32[chDB+k]=tc.dels; v.i32[chIB+k]=tc.ins; }
+      } else {
+        const merged = resolveLargeChunksJs(v.u16, v.i32, pAIdsMid>>1, pBIdsMid>>1, pIdMeta>>2, pChO>>2, pChP>>2, pChDels>>2, pChIns>>2, numCh, prefix);
+        numCh = merged.o.length;
+        if (numCh > chCap) { chCap = numCh + 4; setChLayout(chCap, false); core.ensureWasmMem(scratchBase); v = core.getViews(); }
+        const oB = pChO>>2, pB2 = pChP>>2, dB = pChDels>>2, iB = pChIns>>2;
+        for (let k = 0; k < numCh; k++) { v.i32[oB+k]=merged.o[k]; v.i32[pB2+k]=merged.p[k]; v.i32[dB+k]=merged.d[k]; v.i32[iB+k]=merged.i[k]; }
+      }
+    }
+  }
+
+  v = core.getViews();
+  const i32 = v.i32;
+  const pHunkBounds = useFixed ? fixedHunkBounds : scratchBase;
+  const canUseDirect = directOutPtr > 0 && (fixedChBase === 0 || useFixed);
+  const totalCaseBytes = (i32[saBase + n] - i32[saBase]) + (i32[sbBase + m] - i32[sbBase]) + (n + m) * 4 + numCh * 72 + 2048;
+  let useDirect = canUseDirect && directOutCap >= totalCaseBytes, maxOutBytes = totalCaseBytes;
+  if (!useDirect) {
+    let hunkRawBytes = 0, hunkLines = 0;
+    const chOB = pChO>>2, chPB = pChP>>2, chDB = pChDels>>2, chIB = pChIns>>2;
+    for (let k = 0; k < numCh; k++) {
+      const o = i32[chOB+k], p = i32[chPB+k], d = i32[chDB+k], ins = i32[chIB+k];
+      const o0 = o > CONTEXT ? o - CONTEXT : 0, o1 = o + d + CONTEXT < n ? o + d + CONTEXT : n;
+      hunkRawBytes += (i32[saBase+o1] - i32[saBase+o0]) + (i32[sbBase+p+ins] - i32[sbBase+p]);
+      hunkLines += (o1 - o0) + ins;
+    }
+    maxOutBytes = hunkRawBytes + hunkLines * 4 + numCh * 72 + 2048;
+    useDirect = canUseDirect && directOutCap >= maxOutBytes;
+  }
+  const pOut = useDirect ? directOutPtr : align8((useFixed ? workBase : pHunkBounds) + (chCap * 2 + 4) * 4);
+  core.ensureWasmMem(useDirect ? Math.max(pOut + maxOutBytes, pHunkBounds + (chCap * 2 + 4) * 4) : align8(pOut + maxOutBytes));
+  const outLen = wasm.formatPatch(ptrA, pStartsA, n, ptrB, pStartsB, m, pChO, pChP, pChDels, pChIns, numCh, pOut, pHunkBounds, jsonMode ? 1 : 0, oldBareIdx, newBareIdx);
+  return { pOut, outLen, usedDirect: useDirect };
 }
 
 function myersExactPrunedJs(aIds, n, bIds, m, upperBound) {
@@ -180,9 +303,9 @@ function runWasmAscii(oldText, newText) {
   let maxId = 0;
   if (midN > 0 && midM > 0) maxId = rh.internMiddle(ptrA, pStartsA, ptrB, pStartsB, prefix, midN, midM, htSize, pHt, pAIds, pBIds, pIdMeta, 0);
   v = core.getViews();
-  const res = core.solveInternedAndFormatWasm(
+  const res = solveInternedAndFormatWasm(
     wasm, pCtx, ptrA, pStartsA, n, ptrB, pStartsB, m, prefix, 0, midN, midM, maxId, pAIds, pBIds, pIdMeta,
-    workBase, false, n > 0 && v.u8[ptrA + lenA - 1] !== 10 ? n - 1 : -1, m > 0 && v.u8[ptrB + lenB - 1] !== 10 ? m - 1 : -1, 0, 0,
+    workBase, false, n > 0 && v.u8[ptrA + lenA - 1] !== 10 ? n - 1 : -1, m > 0 && v.u8[ptrB + lenB - 1] !== 10 ? m - 1 : -1, 0, 0, 0, 0,
   );
   v = core.getViews();
   return res === null ? null : v.nodeBuf.toString('latin1', res.pOut, res.pOut + res.outLen);
@@ -267,11 +390,151 @@ function run(input) {
   return wasmOut !== null ? wasmOut : runJs(oldText, newText);
 }
 
+function matchKeyJs(buf, pos, end, key) {
+  const klen = key.length;
+  if (pos + klen + 2 > end || buf[pos] !== 34 || buf[pos + klen + 1] !== 34) return -1;
+  for (let i = 0; i < klen; i++) if (buf[pos + 1 + i] !== key.charCodeAt(i)) return -1;
+  return pos + klen + 2;
+}
+
+function runCasesJsonCoreJs(wasm, pRaw, rawCap, rawLen, slotMax) {
+  const pCtx = 64, pMeta = 320;
+  const pOutArr = align8(pRaw + rawCap + 64);
+  const outArrCap = Math.max(Math.min(rawCap, 3 * 1024 * 1024) + 524288, 2 * 1024 * 1024);
+  const pStartsA = align8(pOutArr + outArrCap);
+  const pStartsB = align8(pStartsA + (slotMax + 6) * 4);
+  const pAIds = align8(pStartsB + (slotMax + 6) * 4);
+  const pBIds = align8(pAIds + (slotMax + 6) * 2);
+  const pIdMeta = align8(pBIds + (slotMax + 6) * 2);
+  const workBase0 = align8(pIdMeta + (slotMax + 6) * 8), pHt = workBase0;
+
+  core.ensureWasmMem(Math.max(workBase0 + 360 * 1024, core.INIT_PAGES * 65536));
+  let v = core.getViews(), rawBuf = v.u8.subarray(pRaw, pRaw + rawLen);
+  let pos = skipWsJs(rawBuf, 0, rawLen);
+  if (pos >= rawLen || rawBuf[pos] !== 91) return null;
+  pos = skipWsJs(rawBuf, pos + 1, rawLen);
+  if (pos < rawLen && rawBuf[pos] === 93) {
+    pos = skipWsJs(rawBuf, pos + 1, rawLen);
+    return pos === rawLen ? new Uint8Array([91, 93]) : null;
+  }
+
+  let outCursor = 0, flushedChunks = null;
+  const flushOut = () => {
+    if (outCursor === 0) return true;
+    v = core.getViews();
+    if (flushedChunks === null) flushedChunks = [];
+    flushedChunks.push(v.u8.slice(pOutArr, pOutArr + outCursor));
+    outCursor = 0;
+    return true;
+  };
+  const writeByte = (b) => {
+    if (outCursor >= outArrCap && !flushOut()) return false;
+    v.u8[pOutArr + outCursor++] = b;
+    return true;
+  };
+
+  if (!writeByte(91)) return null;
+  let caseIdx = 0;
+  const metaBase = pMeta >> 2, aBase = pAIds >> 1, bBase = pBIds >> 1, idMetaBase = pIdMeta >> 2;
+
+  while (pos < rawLen) {
+    if (pos >= rawLen || rawBuf[pos] !== 123) return null;
+    pos = skipWsJs(rawBuf, pos + 1, rawLen);
+
+    let gotOld = false, gotNew = false, n = 0, bareA = 0, maxId = 0, m = 0, bareB = 0;
+
+    while (pos < rawLen && rawBuf[pos] !== 125) {
+      const kAfterInput = matchKeyJs(rawBuf, pos, rawLen, 'input');
+      if (kAfterInput >= 0) {
+        pos = skipWsJs(rawBuf, kAfterInput, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
+        pos = skipWsJs(rawBuf, pos + 1, rawLen); if (pos >= rawLen || rawBuf[pos] !== 123) return null;
+        pos = skipWsJs(rawBuf, pos + 1, rawLen);
+        while (pos < rawLen && rawBuf[pos] !== 125) {
+          const kOld = matchKeyJs(rawBuf, pos, rawLen, 'old');
+          const kNew = kOld < 0 ? matchKeyJs(rawBuf, pos, rawLen, 'new') : -1;
+          if (kOld >= 0) {
+            pos = skipWsJs(rawBuf, kOld, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
+            pos = skipWsJs(rawBuf, pos + 1, rawLen); if (pos >= rawLen || rawBuf[pos] !== 34) return null;
+            v.i32[metaBase] = slotMax;
+            n = wasm.scanAndInternOld(pRaw, pos, rawLen, pStartsA, pMeta, pHt, pAIds, pIdMeta);
+            if (n < 0) return null;
+            pos = v.i32[metaBase]; bareA = v.i32[metaBase + 1]; maxId = v.i32[metaBase + 3]; gotOld = true;
+          } else if (kNew >= 0) {
+            if (!gotOld) return null;
+            pos = skipWsJs(rawBuf, kNew, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
+            pos = skipWsJs(rawBuf, pos + 1, rawLen); if (pos >= rawLen || rawBuf[pos] !== 34) return null;
+            v.i32[metaBase] = slotMax;
+            m = wasm.scanAndInternNew(pRaw, pos, rawLen, pStartsB, pMeta, pStartsA, n, bareA, pHt, pAIds, pBIds, pIdMeta, 0);
+            if (m < 0) return null;
+            pos = v.i32[metaBase]; bareB = v.i32[metaBase + 1]; gotNew = true;
+          } else {
+            const kEnd = skipJsonString(rawBuf, pos, rawLen); if (kEnd < 0) return null;
+            for (let q = pos + 1; q < kEnd - 1; q++) if (rawBuf[q] === 92) return null;
+            pos = skipWsJs(rawBuf, kEnd, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
+            pos = skipJsonValue(rawBuf, pos + 1, rawLen); if (pos < 0) return null;
+          }
+          pos = skipWsJs(rawBuf, pos, rawLen);
+          if (pos < rawLen && rawBuf[pos] === 44) { pos = skipWsJs(rawBuf, pos + 1, rawLen); continue; }
+          if (pos < rawLen && rawBuf[pos] === 125) break;
+          return null;
+        }
+        if (pos >= rawLen || rawBuf[pos] !== 125) return null;
+        pos++;
+      } else {
+        const kEnd = skipJsonString(rawBuf, pos, rawLen); if (kEnd < 0) return null;
+        for (let q = pos + 1; q < kEnd - 1; q++) if (rawBuf[q] === 92) return null;
+        pos = skipWsJs(rawBuf, kEnd, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
+        pos = skipJsonValue(rawBuf, pos + 1, rawLen); if (pos < 0) return null;
+      }
+      pos = skipWsJs(rawBuf, pos, rawLen);
+      if (pos < rawLen && rawBuf[pos] === 44) { pos = skipWsJs(rawBuf, pos + 1, rawLen); continue; }
+      if (pos < rawLen && rawBuf[pos] === 125) break;
+      return null;
+    }
+
+    if (pos >= rawLen || rawBuf[pos] !== 125 || !gotOld || !gotNew) return null;
+    pos++;
+
+    if (caseIdx > 0 && !writeByte(44)) return null;
+    let prefix = 0; const minNM = n < m ? n : m;
+    while (prefix < minNM) { const id = v.u16[aBase + prefix]; if (id !== v.u16[bBase + prefix]) break; const o = idMetaBase + (id << 1); v.i32[o]--; v.i32[o + 1]--; prefix++; }
+    let suffix = 0; const maxSuf = minNM - prefix;
+    while (suffix < maxSuf) { const id = v.u16[aBase + n - 1 - suffix]; if (id !== v.u16[bBase + m - 1 - suffix]) break; const o = idMetaBase + (id << 1); v.i32[o]--; v.i32[o + 1]--; suffix++; }
+    const midN = n - prefix - suffix, midM = m - prefix - suffix;
+    const res = solveInternedAndFormatWasm(
+      wasm, pCtx, pRaw, pStartsA, n, pRaw, pStartsB, m, prefix, suffix, midN, midM, maxId,
+      pAIds + (prefix << 1), pBIds + (prefix << 1), pIdMeta,
+      workBase0, true, bareA ? n - 1 : -1, bareB ? m - 1 : -1,
+      pOutArr + outCursor, outArrCap - outCursor, 0, 0,
+    );
+    v = core.getViews();
+    rawBuf = v.u8.subarray(pRaw, pRaw + rawLen);
+    if (res === null) return null;
+    if (res.usedDirect) outCursor += res.outLen;
+    else { if (!flushOut()) return null; flushedChunks.push(v.u8.slice(res.pOut, res.pOut + res.outLen)); }
+
+    caseIdx++;
+    pos = skipWsJs(rawBuf, pos, rawLen);
+    if (pos < rawLen && rawBuf[pos] === 44) { pos = skipWsJs(rawBuf, pos + 1, rawLen); continue; }
+    if (pos < rawLen && rawBuf[pos] === 93) {
+      pos = skipWsJs(rawBuf, pos + 1, rawLen);
+      if (pos !== rawLen) return null;
+      break;
+    }
+    return null;
+  }
+
+  if (!writeByte(93)) return null;
+  if (flushedChunks === null) return v.u8.subarray(pOutArr, pOutArr + outCursor);
+  if (outCursor > 0) flushedChunks.push(v.u8.slice(pOutArr, pOutArr + outCursor));
+  return Buffer.concat(flushedChunks);
+}
+
 function runCasesJsonBuffer(rawBuf) {
   const rawLen = rawBuf.length, pRaw = 384;
   const wasm = core.ensureWasmMem(Math.max(pRaw + rawLen + 64, core.INIT_PAGES * 65536));
   core.getViews().u8.set(rawBuf, pRaw);
-  return core.runCasesJsonCore(wasm, pRaw, rawLen, rawLen, -1, rawLen, rawLen, -1, 65530);
+  return runCasesJsonCoreJs(wasm, pRaw, rawLen, rawLen, 65530);
 }
 
 function runCasesJsonFile(filePath) {
@@ -286,7 +549,28 @@ function runCasesJsonFile(filePath) {
     while (got < rawLen) { const n = readSync(fd, u8, pRaw + got, rawLen - got, got); if (n <= 0) break; got += n; }
     if (got !== rawLen) return null;
   } finally { closeSync(fd); }
-  return core.runCasesJsonCore(wasm, pRaw, rawLen, rawLen, -1, rawLen, rawLen, -1, 65530);
+  return runCasesJsonCoreJs(wasm, pRaw, rawLen, rawLen, 65530);
 }
 
-module.exports = { run, runCasesJsonBuffer, runCasesJsonFile, getWasmCore: core.getWasmCore, myersExactPrunedJs, u16AToSignedI32, u16BToSignedI32 };
+function resolveLargeChunksJs(u16, i32, aBase, bBase, metaBase, chOB, chPB, chDB, chIB, numCh, prefix) {
+  const o = [], p = [], d = [], i = [];
+  const pushM = (oo, pp, dd, ii) => {
+    const len = o.length;
+    if (len > 0 && o[len - 1] + d[len - 1] === oo && p[len - 1] + i[len - 1] === pp) { d[len - 1] += dd; i[len - 1] += ii; }
+    else { o.push(oo); p.push(pp); d.push(dd); i.push(ii); }
+  };
+  for (let k = 0; k < numCh; k++) {
+    const dd = i32[chDB + k], ii = i32[chIB + k];
+    if (dd < 0 || ii < 0) {
+      const baseA = i32[chOB + k], baseB = i32[chPB + k], cn = -dd, cm = -ii;
+      const tcList = myersExactPrunedJs(u16AToSignedI32(u16, i32, aBase + baseA, cn, metaBase), cn, u16BToSignedI32(u16, bBase + baseB, cm), cm, cn + cm);
+      for (let j = 0; j < tcList.length; j++) { const tc = tcList[j]; pushM(prefix + baseA + tc.o, prefix + baseB + tc.p, tc.dels, tc.ins); }
+    } else pushM(i32[chOB + k], i32[chPB + k], dd, ii);
+  }
+  return { o, p, d, i };
+}
+
+module.exports = {
+  run, runCasesJsonBuffer, runCasesJsonFile, runCasesJsonCoreJs, solveInternedAndFormatWasm,
+  getWasmCore: core.getWasmCore, myersExactPrunedJs, u16AToSignedI32, u16BToSignedI32, resolveLargeChunksJs,
+};

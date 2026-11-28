@@ -1,37 +1,29 @@
 'use strict';
-// High-speed exact drop-in implementation of makefun-diff 1.0.0 (V18).
-// Pure-CJS 19B-TS hot path -> 4.25 MiB (68 pages) overlaid pre-slid streaming WASM SIMD128:
-// - 64B/iter zero-waste SIMD128 raw-JSON scanner + cache-line interleaved 8B pIdMeta
+// High-speed exact drop-in implementation of makefun-diff 1.0.0 (V20).
+// Pure-CJS 19B-TS -> 3.875 MiB (62 pages, ZERO mem.grow) Overlaid Pre-Slid Streaming WASM SIMD128:
+// - 960 KiB direct output buffer overlaid over hot intern/solve buffers (0 cold output pages!)
+// - trimSolveAndFormat runs prefix/suffix + Certified Kadane Phi + Bitset Pareto-LIS + Myers + formatPatch in 1 WASM call
+// - 64B/iter zero-waste SIMD128 raw-JSON scanner + inline old eqBytes + 8B interleaved pIdMeta
 // - 64B/iter SIMD128 Block-Sync direct-JSON scanner (ZERO cntB zero-fill, ZERO Step-1 pass)
-// - Theorem-L (O(G) Forward+Backward Kadane) + 3 KiB Bitset Pareto-LIS + O(1) single-gap emit
-// - SIMD128 wild-copy 640 KiB streaming JSON patch emitter + O(1) jump-table WASM decoder.
+// - Zero-alloc single-buffer WASM builder + SIMD128 wild-copy JSON patch emitter.
 
 const { setFlagsFromString } = require('node:v8');
-setFlagsFromString('--no-incremental-marking');
-setFlagsFromString('--no-concurrent-recompilation');
-setFlagsFromString('--no-turbofan');
-setFlagsFromString('--no-maglev');
-setFlagsFromString('--no-concurrent-sparkplug');
-setFlagsFromString('--no-concurrent-marking');
-setFlagsFromString('--no-concurrent-sweeping');
-setFlagsFromString('--no-concurrent-minor-ms-marking');
-setFlagsFromString('--no-concurrent-array-buffer-sweeping');
-setFlagsFromString('--single-threaded-gc');
-setFlagsFromString('--no-use-osr');
-setFlagsFromString('--no-wasm-tier-up');
-setFlagsFromString('--no-wasm-dynamic-tiering');
-setFlagsFromString('--wasm-lazy-compilation');
-setFlagsFromString('--wasm-num-compilation-tasks=1');
+setFlagsFromString(
+  '--no-incremental-marking --no-concurrent-recompilation --no-turbofan --no-maglev ' +
+  '--no-concurrent-sparkplug --no-concurrent-marking --no-concurrent-sweeping ' +
+  '--no-concurrent-minor-ms-marking --no-concurrent-array-buffer-sweeping ' +
+  '--single-threaded-gc --no-use-osr --no-wasm-tier-up --no-wasm-dynamic-tiering ' +
+  '--wasm-lazy-compilation --wasm-num-compilation-tasks=1',
+);
 
 const { openSync, fstatSync, readSync, writeSync, closeSync } = require('node:fs');
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
-const INIT_PAGES = 72; // 4.50 MiB overlaid WASM memory (zero mem.grow, zero cold page faults!)
+const INIT_PAGES = 62; // 3.875 MiB: exact zero-grow budget for overlaid streaming
 const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b;
 const ASCII_TBL = ['makefun-diff/1 old=', ' new=', ' hunks=', ' deleted=', ' inserted='];
 
-// O(1) lookup table for single-byte WASM opcodes
 const OP1 = new Uint8Array(128);
 OP1[59]=0x0b; OP1[58]=0x05; OP1[82]=0x0f; OP1[43]=0x6a; OP1[45]=0x6b; OP1[42]=0x6c;
 OP1[47]=0x6d; OP1[68]=0x6e; OP1[37]=0x70; OP1[38]=0x71; OP1[124]=0x72; OP1[94]=0x73;
@@ -54,52 +46,95 @@ function writeSleb(u, p, v) {
   }
 }
 
+const HASH_HDR = [0x20,0,0x20,0,0x6a,0x21,0,0x20,0,0x41,8,0x4e,0x04,0x40];
+const GOLD64_SLEB = [0x95, 0xf8, 0xa9, 0xfa, 0x97, 0xf3, 0xee, 0x9b, 0x9e, 0x7f];
 function emitHashIn(u, p, ptrL, startL, lenL, hL, tmpL, i64L) {
   const E = (a) => { for (let i = 0; i < a.length; i++) u[p++] = a[i]; };
-  E([0x20, ptrL, 0x20, startL, 0x6a, 0x21, tmpL, 0x20, lenL, 0x41, 8, 0x4e, 0x04, 0x40]);
-    E([0x20, tmpL, 0x29, 0, 0, 0x20, tmpL, 0x20, lenL, 0x6a, 0x41, 8, 0x6b, 0x29, 0, 0,
-       0x85, 0x22, i64L, 0xa7, 0x20, i64L, 0x42, 32, 0x88, 0xa7, 0x73, 0x20, lenL, 0x73, 0x21, hL,
-       0x20, lenL, 0x41, 16, 0x4e, 0x04, 0x40, 0x20, hL, 0x41]);
+  E([0x20, ptrL, 0x20, startL, 0x6a, 0x21, tmpL, 0x20, lenL, 0x41, 8, 0x4e, 0x04, 0x40,
+       0x20, tmpL, 0x29, 0, 0,
+       0x20, tmpL, 0x20, lenL, 0x6a, 0x41, 8, 0x6b, 0x29, 0, 0, 0x85,
+       0x20, lenL, 0xad, 0x85, 0x42]);
+    E(GOLD64_SLEB);
+    E([0x7e, 0x22, i64L, 0x42, 32, 0x88, 0xa7, 0x20, i64L, 0xa7, 0x73, 0x21, hL,
+     0x05, 0x20, lenL, 0x41, 4, 0x4e, 0x04, 0x40, 0x20, lenL, 0x20, tmpL, 0x28, 0, 0, 0x73, 0x41]);
     p = writeSleb(u, p, -2048144789);
-    E([0x6c, 0x20, tmpL, 0x20, lenL, 0x41, 1, 0x76, 0x6a, 0x41, 2, 0x6b, 0x28, 0, 0, 0x73, 0x21, hL, 0x0b]);
-  E([0x05, 0x20, lenL, 0x41, 4, 0x4e, 0x04, 0x40, 0x20, lenL, 0x20, tmpL, 0x28, 0, 0, 0x73, 0x41]);
+    E([0x6c, 0x20, tmpL, 0x20, lenL, 0x6a, 0x41, 4, 0x6b, 0x28, 0, 0, 0x73, 0x22, hL,
+       0x20, hL, 0x41, 16, 0x76, 0x73, 0x41]);
     p = writeSleb(u, p, -2048144789);
-    E([0x6c, 0x20, tmpL, 0x20, lenL, 0x6a, 0x41, 4, 0x6b, 0x28, 0, 0, 0x73, 0x21, hL]);
-  E([0x05, 0x41]); p = writeSleb(u, p, -2128831035);
+    E([0x6c, 0x22, hL, 0x20, hL, 0x41, 13, 0x76, 0x73, 0x21, hL,
+     0x05, 0x41]); p = writeSleb(u, p, -2128831035);
     E([0x20, lenL, 0x73, 0x21, hL, 0x20, lenL, 0x04, 0x40, 0x20, hL, 0x20, tmpL, 0x2d, 0, 0, 0x73, 0x41]);
     p = writeSleb(u, p, 16777619); E([0x6c, 0x21, hL, 0x20, lenL, 0x41, 1, 0x4a, 0x04, 0x40, 0x20, hL, 0x20, tmpL, 0x2d, 0, 1, 0x73, 0x41]);
     p = writeSleb(u, p, 16777619); E([0x6c, 0x21, hL, 0x20, lenL, 0x41, 2, 0x4a, 0x04, 0x40, 0x20, hL, 0x20, tmpL, 0x2d, 0, 2, 0x73, 0x41]);
-    p = writeSleb(u, p, 16777619); E([0x6c, 0x21, hL, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b]);
-  E([0x20, hL, 0x20, hL, 0x41, 16, 0x76, 0x73, 0x41]);
-  p = writeSleb(u, p, -2048144789);
-  E([0x6c, 0x22, hL, 0x20, hL, 0x41, 13, 0x76, 0x73, 0x21, hL]);
+    p = writeSleb(u, p, 16777619); E([0x6c, 0x22, hL, 0x20, hL, 0x41, 16, 0x76, 0x73, 0x21, hL, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b]);
+  return p;
+}
+void HASH_HDR;
+
+function emitEqIn(u, p, p1, p2, len, tmp, res) {
+  const E = (a) => { for (let i = 0; i < a.length; i++) u[p++] = a[i]; };
+  E([
+    0x41, 1, 0x21, res, 0x02, 0x40,
+    0x20, len, 0x41, 16, 0x4e, 0x04, 0x40,
+      0x41, 0, 0x21, tmp, 0x02, 0x40, 0x03, 0x40,
+        0x20, tmp, 0x41, 16, 0x6a, 0x20, len, 0x4e, 0x0d, 1,
+        0x20, p1, 0x20, tmp, 0x6a, 0xfd, 0, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0xfd, 0, 0, 0,
+        0xfd, 0x51, 0xfd, 0x53, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 4, 0x0b,
+        0x20, tmp, 0x41, 16, 0x6a, 0x21, tmp, 0x0c, 0,
+      0x0b, 0x0b,
+      0x20, len, 0x41, 16, 0x6b, 0x21, tmp,
+      0x20, p1, 0x20, tmp, 0x6a, 0xfd, 0, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0xfd, 0, 0, 0,
+      0xfd, 0x51, 0xfd, 0x53, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0b, 0x0c, 1,
+    0x0b,
+    0x20, len, 0x41, 8, 0x4e, 0x04, 0x40,
+      0x20, p1, 0x29, 0, 0, 0x20, p2, 0x29, 0, 0, 0x52, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 2, 0x0b,
+      0x20, len, 0x41, 8, 0x6b, 0x21, tmp,
+      0x20, p1, 0x20, tmp, 0x6a, 0x29, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0x29, 0, 0, 0x52,
+      0x04, 0x40, 0x41, 0, 0x21, res, 0x0b, 0x0c, 1,
+    0x0b,
+    0x20, len, 0x41, 4, 0x4e, 0x04, 0x40,
+      0x20, p1, 0x28, 0, 0, 0x20, p2, 0x28, 0, 0, 0x47, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 2, 0x0b,
+      0x20, len, 0x41, 4, 0x6b, 0x21, tmp,
+      0x20, p1, 0x20, tmp, 0x6a, 0x28, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0x28, 0, 0, 0x47,
+      0x04, 0x40, 0x41, 0, 0x21, res, 0x0b, 0x0c, 1,
+    0x0b,
+    0x20, len, 0x04, 0x40,
+      0x20, p1, 0x2d, 0, 0, 0x20, p2, 0x2d, 0, 0, 0x47, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 2, 0x0b,
+      0x20, len, 0x41, 1, 0x4a, 0x04, 0x40,
+        0x20, len, 0x41, 1, 0x6b, 0x21, tmp,
+        0x20, p1, 0x20, tmp, 0x6a, 0x2d, 0, 0, 0x20, p2, 0x20, tmp, 0x6a, 0x2d, 0, 0, 0x47,
+        0x04, 0x40, 0x41, 0, 0x21, res, 0x0c, 3, 0x0b,
+        0x20, len, 0x41, 3, 0x46, 0x04, 0x40,
+          0x20, p1, 0x2d, 0, 1, 0x20, p2, 0x2d, 0, 1, 0x47, 0x04, 0x40, 0x41, 0, 0x21, res, 0x0b,
+        0x0b,
+      0x0b,
+    0x0b, 0x0b,
+  ]);
   return p;
 }
 
-// Fast SIMD128 wild-copy line emitter (avoids memory.copy overhead on lines <= 64B!)
 function emitCopyLine(u, p, dst, ch2, ptr, ps, li, bare, jm, sL, lenL) {
   const E = (a) => { for (let i = 0; i < a.length; i++) u[p++] = a[i]; };
   u[p++]=0x20; u[p++]=dst; u[p++]=0x41; if (ch2<=63) u[p++]=ch2; else p=writeSleb(u,p,ch2); u[p++]=0x3a; u[p++]=0; u[p++]=0;
   E([0x20, dst, 0x41, 1, 0x6a, 0x21, dst,
      0x20, ps, 0x20, li, 0x41, 2, 0x74, 0x6a, 0x22, sL,
      0x28, 0, 4, 0x20, sL, 0x28, 0, 0, 0x22, sL, 0x6b, 0x21, lenL,
-     0x20, ptr, 0x20, sL, 0x6a, 0x21, sL]); // sL = src = ptr + start
-  // Fast overlapping wild-copy for lenL <= 64, else memory.copy
-  E([0x20, lenL, 0x41, 16, 0x4e, 0x04, 0x40, // if len >= 16
-       0x20, lenL, 0x41, 64, 0x4c, 0x04, 0x40, // if len <= 64
-         0x20, dst, 0x20, sL, 0xfd, 0, 0, 0, 0xfd, 11, 0, 0, // v128 store [0]
-         0x20, lenL, 0x41, 32, 0x4a, 0x04, 0x40, // if len > 32
-           0x20, dst, 0x20, sL, 0xfd, 0, 0, 16, 0xfd, 11, 0, 16, // v128 store [16]
-           0x20, lenL, 0x41, 48, 0x4a, 0x04, 0x40, // if len > 48
-             0x20, dst, 0x20, sL, 0xfd, 0, 0, 32, 0xfd, 11, 0, 32, // v128 store [32]
+     0x20, ptr, 0x20, sL, 0x6a, 0x21, sL,
+     0x20, lenL, 0x41, 16, 0x4e, 0x04, 0x40,
+       0x20, lenL, 0x41, 64, 0x4c, 0x04, 0x40,
+         0x20, dst, 0x20, sL, 0xfd, 0, 0, 0, 0xfd, 11, 0, 0,
+         0x20, lenL, 0x41, 32, 0x4a, 0x04, 0x40,
+           0x20, dst, 0x20, sL, 0xfd, 0, 0, 16, 0xfd, 11, 0, 16,
+           0x20, lenL, 0x41, 48, 0x4a, 0x04, 0x40,
+             0x20, dst, 0x20, sL, 0xfd, 0, 0, 32, 0xfd, 11, 0, 32,
            0x0b,
          0x0b,
-         0x20, dst, 0x20, lenL, 0x6a, 0x41, 16, 0x6b, 0x20, sL, 0x20, lenL, 0x6a, 0x41, 16, 0x6b, 0xfd, 0, 0, 0, 0xfd, 11, 0, 0, // v128 tail
-       0x05, // > 64: bulk memory.copy
+         0x20, dst, 0x20, lenL, 0x6a, 0x41, 16, 0x6b, 0x20, sL, 0x20, lenL, 0x6a, 0x41, 16, 0x6b, 0xfd, 0, 0, 0, 0xfd, 11, 0, 0,
+       0x05,
          0x20, dst, 0x20, sL, 0x20, lenL, 0xfc, 0x0a, 0, 0,
        0x0b,
-     0x05, // < 16
-       0x20, lenL, 0x41, 8, 0x4e, 0x04, 0x40, // >= 8
+     0x05,
+       0x20, lenL, 0x41, 8, 0x4e, 0x04, 0x40,
          0x20, dst, 0x20, sL, 0x29, 0, 0, 0x37, 0, 0,
          0x20, dst, 0x20, lenL, 0x6a, 0x41, 8, 0x6b, 0x20, sL, 0x20, lenL, 0x6a, 0x41, 8, 0x6b, 0x29, 0, 0, 0x37, 0, 0,
        0x05,
@@ -120,6 +155,7 @@ function emitCopyLine(u, p, dst, ch2, ptr, ps, li, bare, jm, sL, lenL) {
   return p;
 }
 
+// Compact Sparkplug-optimal mnemonic decoder (tiny bytecode, zero closures)
 function decodeAsm(src, u, p) {
   const n = src.length;
   let i = 0;
@@ -128,27 +164,18 @@ function decodeAsm(src, u, p) {
     if (ch <= 32) continue;
     const o1 = OP1[ch];
     if (o1 !== 0) { u[p++] = o1; continue; }
-    let v = 0;
+    let v = 0, b = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0, a8 = 0;
     switch (ch) {
-      case 103: // gN
+      case 103: case 115: case 116: case 122: case 117: case 100: case 98: case 102: case 107:
         while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++] = 0x20; u[p++] = v; break;
-      case 115: // sN
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++] = 0x21; u[p++] = v; break;
-      case 116: // tN
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++] = 0x22; u[p++] = v; break;
-      case 122: // zN
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x41; u[p++]=0; u[p++]=0x21; u[p++]=v; break;
-      case 117: // uN
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x20; u[p++]=v; u[p++]=0x41; u[p++]=1; u[p++]=0x6a; u[p++]=0x21; u[p++]=v; break;
-      case 100: // dN
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x20; u[p++]=v; u[p++]=0x41; u[p++]=1; u[p++]=0x6b; u[p++]=0x21; u[p++]=v; break;
-      case 99: { // cN
+        if (ch === 103) { u[p++] = 0x20; u[p++] = v; }
+        else if (ch === 115) { u[p++] = 0x21; u[p++] = v; }
+        else if (ch === 116) { u[p++] = 0x22; u[p++] = v; }
+        else if (ch === 122) { u[p++] = 0x41; u[p++] = 0; u[p++] = 0x21; u[p++] = v; }
+        else if (ch === 117 || ch === 100) { u[p++]=0x20; u[p++]=v; u[p++]=0x41; u[p++]=1; u[p++]=ch===117?0x6a:0x6b; u[p++]=0x21; u[p++]=v; }
+        else { u[p++] = ch === 98 ? 0x0c : ch === 102 ? 0x0d : 0x10; u[p++] = v; }
+        break;
+      case 99: {
         let neg = 0; if (i < n && src.charCodeAt(i) === 45) { neg = 1; i++; }
         while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
         if (neg) v = -v;
@@ -159,35 +186,11 @@ function decodeAsm(src, u, p) {
       case 66: u[p++]=0x02; u[p++]=0x40; break;
       case 63: u[p++]=0x04; u[p++]=0x40; break;
       case 73: u[p++]=0x04; u[p++]=0x7f; break;
-      case 98:
+      case 109: case 119: case 121: case 112: case 104: case 113:
         while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x0c; u[p++]=v; break;
-      case 102:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x0d; u[p++]=v; break;
-      case 107:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x10; u[p++]=v; break;
-      case 109:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x28; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
-      case 119:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x36; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
-      case 121:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x2d; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
-      case 112:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x3a; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
-      case 104:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x2f; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
-      case 113:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0x3b; u[p++]=0; if (v<128) u[p++]=v; else p=writeUleb(u,p,v); break;
-      case 97: case 114: case 101: case 120: case 111: {
-        let b = 0;
+        u[p++] = ch === 109 ? 0x28 : ch === 119 ? 0x36 : ch === 121 ? 0x2d : ch === 112 ? 0x3a : ch === 104 ? 0x2f : 0x3b;
+        u[p++] = 0; if (v < 128) u[p++] = v; else p = writeUleb(u, p, v); break;
+      case 97: case 114: case 101: case 120: case 111:
         while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { b = b * 10 + d; i++; } else break; }
         i++;
         while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
@@ -195,519 +198,186 @@ function decodeAsm(src, u, p) {
         if (ch === 111) { u[p++]=0x6a; u[p++]=0x2d; u[p++]=0; u[p++]=0; }
         else {
           u[p++]=0x41; u[p++]=(ch === 97 || ch === 114) ? 2 : 1; u[p++]=0x74; u[p++]=0x6a;
-          if (ch === 114) { u[p++]=0x28; u[p++]=0; u[p++]=0; }
-          else if (ch === 120) { u[p++]=0x2f; u[p++]=0; u[p++]=0; }
+          if (ch === 114 || ch === 120) { u[p++]=ch===114?0x28:0x2f; u[p++]=0; u[p++]=0; }
         }
         break;
-      }
-      case 67: case 87: {
+      case 67: case 87:
         while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        const o = v << 2;
+        v <<= 2;
         if (ch === 67) { u[p++]=0x20; u[p++]=0; u[p++]=0x28; u[p++]=0; } else { u[p++]=0x36; u[p++]=0; }
-        if (o < 128) u[p++]=o; else p=writeUleb(u,p,o); break;
-      }
-      case 65: case 88: {
-        let s = 0;
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { s = s * 10 + d; i++; } else break; }
-        i++;
+        if (v < 128) u[p++]=v; else p=writeUleb(u,p,v); break;
+      case 65: case 88:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { b = b * 10 + d; i++; } else break; }
+        b <<= 2; i++;
         while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        const o = s << 2;
-        u[p++]=0x20; u[p++]=0; u[p++]=0x28; u[p++]=0; if (o<128) u[p++]=o; else p=writeUleb(u,p,o);
+        u[p++]=0x20; u[p++]=0; u[p++]=0x28; u[p++]=0; if (b<128) u[p++]=b; else p=writeUleb(u,p,b);
         u[p++]=0x20; u[p++]=v; u[p++]=0x41; u[p++]=2; u[p++]=0x74; u[p++]=0x6a;
-        if (ch === 88) { u[p++]=0x28; u[p++]=0; u[p++]=0; }
+        if (ch === 88) { u[p++]=0x28; u[p++]=0; u[p++]=0; } break;
+      case 86: case 118: case 83:
+        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
+        u[p++]=0xfd;
+        if (ch === 86) { u[p++]=0; u[p++]=0; u[p++]=v; }
+        else if (ch === 83) u[p++]=v;
+        else { u[p++]=0x0c; for (let j=0;j<16;j++) u[p++]=v; }
         break;
-      }
-      case 86:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0xfd; u[p++]=0; u[p++]=0; u[p++]=v; break;
-      case 118:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0xfd; u[p++]=0x0c; for (let j=0;j<16;j++) u[p++]=v; break;
-      case 83:
-        while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v = v * 10 + d; i++; } else break; }
-        u[p++]=0xfd; u[p++]=v; break;
-      case 77: u[p++]=0xfc; u[p++]=0x0a; u[p++]=0; u[p++]=0; break;
-      case 70: u[p++]=0xfc; u[p++]=0x0b; u[p++]=0; break;
-      case 72: case 69: case 78: case 75: {
-        const args = [];
+      case 77: case 70: u[p++]=0xfc; u[p++]=ch===77?0x0a:0x0b; u[p++]=0; if (ch===77) u[p++]=0; break;
+      case 72: case 80: case 69: case 78: case 75: {
+        let k = 0; b = 0; v = 0;
         for (;;) {
-          let x = 0;
-          while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { x = x * 10 + d; i++; } else break; }
-          args.push(x);
-          if (i < n && src.charCodeAt(i) === 44) i++; else break;
+          let x = 0; while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { x = x * 10 + d; i++; } else break; }
+          if (k===0) b=x; else if (k===1) v=x; else if (k===2) a2=x; else if (k===3) a3=x; else if (k===4) a4=x;
+          else if (k===5) a5=x; else if (k===6) a6=x; else if (k===7) a7=x; else a8=x;
+          k++; if (i < n && src.charCodeAt(i) === 44) i++; else break;
         }
-        if (ch === 72) p = emitHashIn(u, p, args[0], args[1], args[2], args[3], args[4], args[5]);
+        if (ch === 72) p = emitHashIn(u, p, b, v, a2, a3, a4, a5);
+        else if (ch === 80) p = emitEqIn(u, p, b, v, a2, a3, a4);
+        else if (ch === 75) p = emitCopyLine(u, p, b, v, a2, a3, a4, a5, a6, a7, a8);
         else if (ch === 69) {
-          const dst = args[0], s = ASCII_TBL[args[1]];
-          for (let k=0;k<s.length;k++) { const cc=s.charCodeAt(k); u[p++]=0x20; u[p++]=dst; u[p++]=0x41; if (cc<=63) u[p++]=cc; else p=writeSleb(u,p,cc); u[p++]=0x3a; u[p++]=0; u[p++]=k; }
-          u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=s.length; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
-        } else if (ch === 78) {
-          const dst = args[0], jm = args[1];
-          u[p++]=0x20; u[p++]=jm; u[p++]=0x04; u[p++]=0x40;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; p=writeSleb(u,p,92); u[p++]=0x3a; u[p++]=0; u[p++]=0;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; p=writeSleb(u,p,110); u[p++]=0x3a; u[p++]=0; u[p++]=1;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=2; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
-          u[p++]=0x05;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=10; u[p++]=0x3a; u[p++]=0; u[p++]=0;
-            u[p++]=0x20; u[p++]=dst; u[p++]=0x41; u[p++]=1; u[p++]=0x6a; u[p++]=0x21; u[p++]=dst;
-          u[p++]=0x0b;
+          const s = ASCII_TBL[v];
+          for (let j=0;j<s.length;j++) { const cc=s.charCodeAt(j); u[p++]=0x20; u[p++]=b; u[p++]=0x41; if (cc<=63) u[p++]=cc; else p=writeSleb(u,p,cc); u[p++]=0x3a; u[p++]=0; u[p++]=j; }
+          u[p++]=0x20; u[p++]=b; u[p++]=0x41; u[p++]=s.length; u[p++]=0x6a; u[p++]=0x21; u[p++]=b;
         } else {
-          p = emitCopyLine(u, p, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8]);
+          u[p++]=0x20; u[p++]=v; u[p++]=0x04; u[p++]=0x40;
+            u[p++]=0x20; u[p++]=b; u[p++]=0x41; p=writeSleb(u,p,92); u[p++]=0x3a; u[p++]=0; u[p++]=0;
+            u[p++]=0x20; u[p++]=b; u[p++]=0x41; p=writeSleb(u,p,110); u[p++]=0x3a; u[p++]=0; u[p++]=1;
+            u[p++]=0x20; u[p++]=b; u[p++]=0x41; u[p++]=2; u[p++]=0x6a; u[p++]=0x21; u[p++]=b;
+          u[p++]=0x05;
+            u[p++]=0x20; u[p++]=b; u[p++]=0x41; u[p++]=10; u[p++]=0x3a; u[p++]=0; u[p++]=0;
+            u[p++]=0x20; u[p++]=b; u[p++]=0x41; u[p++]=1; u[p++]=0x6a; u[p++]=0x21; u[p++]=b;
+          u[p++]=0x0b;
         }
         break;
       }
       case 74: p = decodeAsm(INTERN_OLD_BODY, u, p); break;
-      case 80: { // P a,b,l,t,r (used only by fallback.cjs run() module)
-        const x = [];
-        for (;;) { let v2 = 0; while (i < n) { const d = src.charCodeAt(i) - 48; if (d >= 0 && d <= 9) { v2 = v2 * 10 + d; i++; } else break; } x.push(v2); if (i < n && src.charCodeAt(i) === 44) i++; else break; }
-        const [a, b, l, t, r] = x;
-        const e = [0x41,1,0x21,r,0x41,0,0x21,t,0x02,0x40,0x03,0x40,0x20,t,0x41,16,0x6a,0x20,l,0x4a,0x0d,1,
-          0x20,a,0x20,t,0x6a,0xfd,0,0,0,0x20,b,0x20,t,0x6a,0xfd,0,0,0,0xfd,0x51,0xfd,0x53,0x04,0x40,0x41,0,0x21,r,0x0c,2,0x0b,
-          0x20,t,0x41,16,0x6a,0x21,t,0x0c,0,0x0b,0x0b,
-          0x20,r,0x04,0x40,0x02,0x40,0x03,0x40,0x20,t,0x20,l,0x4e,0x0d,1,
-          0x20,a,0x20,t,0x6a,0x2d,0,0,0x20,b,0x20,t,0x6a,0x2d,0,0,0x47,0x04,0x40,0x41,0,0x21,r,0x0c,2,0x0b,
-          0x20,t,0x41,1,0x6a,0x21,t,0x0c,0,0x0b,0x0b,0x0b];
-        for (let k = 0; k < e.length; k++) u[p++] = e[k];
-        break;
-      }
     }
   }
   return p;
 }
 
-// Inline hot-path old-line interner (uses shared eqBytes k10 -> compact WASM!)
-const INTERN_OLD_BODY = `
-g20 g19 - s21 H0,19,21,22,27,34 g22 c65535 & s23 g22 c-65536 & s24 g0 g19 + s29
-{ r5,23 t25 Z ?
-    a5,23 g24 g32 | w0 g7 g32 c3 ( + t27 g33 c16 ( c1 | w0 g27 c0 w4 e6,33 g32 q0 u32 b2 ;
-  g25 c-65536 & g24 = ?
-    g25 c65535 & s26 g7 g26 c3 ( + t27 m0 c16 U c2 ( g3 + t28 m0 s30 g28 m4 g30 - g21 = ?
-      g29 g0 g30 + g21 k10 ?
-        g27 g27 m0 c1 + w0 e6,33 g26 q0 b4 ; ; ;
-  g23 c1 + c65535 & s23 b0 }
-u33 g20 s19
-`;
+// Inline old-line interner with inline SIMD128 equality check P (zero call overhead!)
+const INTERN_OLD_BODY = `g20g19-s21H0,19,21,22,27,34g22c65535&s23g22c-65536&s24g0g19+s29{r5,23t25Z?a5,23g24g32|w0g7g32c3(+t27g33c16(c1|w0g27c0w4e6,33g32q0u32b2;g25c-65536&g24=?g25c65535&s26g7g26c3(+t27m0c16Uc2(g3+t28m0s30g28m4g30-g21=?g0g30+s30P29,30,21,28,31g31?g27g27m0c1+w0e6,33g26q0b4;;;g23c1+c65535&s23b0}u33g20s19`;
 
 const JSON_WASM_FUNCS = [
-  // 0: scanAndInternOld(pRaw, pos, rawEnd, pStartsA, pMeta, pHt, pAIds, pIdMeta) -> n
-  // Zero-waste 64B/iter SIMD128 raw-JSON scanner + interleaved 8B pIdMeta
-  [[[26, I32], [1, I64], [5, V128]], `
-g5 c0 c262144 F c1 s32 z33
-g3 g4 m0 c2 ( + s8
-g1 g2 G ? c-1 R ; g0 g1 + t17 y0 c34 ! ? c-1 R ;
-g17 c1 + t17 s16 g16 g0 - s19 g3 t9 g19 w0
-g0 g2 + t18 c68 - s10
-v32 s36 v96 s37 v34 s38 v92 s39
-{ g17 g10 > f1
-  g17 V0 t35 g36 S113 g37 S44 g35 g38 S35 S80 g35 g39 S35 S80 S100 t11 Z ?
-    g17 c16 + t17 V0 t35 g36 S113 g37 S44 g35 g38 S35 S80 g35 g39 S35 S80 S100 t11 Z ?
-      g17 c16 + t17 V0 t35 g36 S113 g37 S44 g35 g38 S35 S80 g35 g39 S35 S80 S100 t11 Z ?
-        g17 c16 + t17 V0 t35 g36 S113 g37 S44 g35 g38 S35 S80 g35 g39 S35 S80 S100 t11 Z ?
-          g17 c16 + s17 b4 ; ; ; ;
-  { g11 Z f1 g11 T s12 g17 g12 + t13 y0 s14
-    g14 c92 = ?
-      g13 y1 s15
-      g15 c110 = ?
-        g9 c4 + t9 g8 G ? c-2 R ;
-        g9 g13 g0 - c2 + t20 w0 J
-      : g15 c114 = ?
-        g13 h2 c28252 = ?
-          g9 c4 + t9 g8 G ? c-2 R ;
-          g9 g13 g0 - c4 + t20 w0 g0 g3 g5 g6 g7 g19 g20 g32 g33 k9 s32 u33 g20 s19
-          g12 c4 + t12 c16 < ? g11 c-1 g12 ( & s11 b5 : g13 c4 + s17 b7 ; ;
-      : g15 c34 ! g15 c92 ! & g15 c116 ! & g15 c98 ! & g15 c102 ! & ? c-1 R ; ; ;
-      g12 c2 + t12 c16 < ? g11 c-1 g12 ( & s11 b2 : g13 c2 + s17 b4 ; ;
-    g14 c34 = ?
-      z15 g13 g0 - s20
-      g19 g20 < ? c1 s15 g9 c4 + t9 g8 G ? c-2 R ; g9 g20 w0 g0 g3 g5 g6 g7 g19 g20 g32 g33 k9 s32 u33 ;
-      g4 g20 c1 + w0 g4 g15 w4 g4 g13 g16 - w8 g4 g32 c1 - w12 g33 R ;
-    c-1 R }
-  g17 c16 + s17 b0 }
-{ g17 g18 G ? c-1 R ; g17 y0 s14
-  g14 c34 = ?
-    z15 g17 g0 - s20
-    g19 g20 < ? c1 s15 g9 c4 + t9 g8 G ? c-2 R ; g9 g20 w0 g0 g3 g5 g6 g7 g19 g20 g32 g33 k9 s32 u33 ;
-    g4 g20 c1 + w0 g4 g15 w4 g4 g17 g16 - w8 g4 g32 c1 - w12 g33 R ;
-  g14 c92 = ?
-    g17 c1 + g18 G ? c-1 R ; g17 y1 s15
-    g15 c110 = ? g9 c4 + t9 g8 G ? c-2 R ; g9 g17 g0 - c2 + t20 w0 g0 g3 g5 g6 g7 g19 g20 g32 g33 k9 s32 u33 g20 s19
-    : g15 c114 ! g15 c34 ! & g15 c92 ! & g15 c116 ! & g15 c98 ! & g15 c102 ! & ? c-1 R ; ;
-    g17 c2 + s17 b1 ;
-  g14 c32 < g14 c128 G | ? c-1 R ; u17 b0 }
-c-1`],
+  // 0: scanAndInternOld
+  [[[26, I32], [1, I64], [5, V128]], `g5c0c262144Fc1s32z33g3g4m0c2(+s8g1g2G?c-1R;g0g1+t17y0c34!?c-1R;g17c1+t17s16g16g0-s19g3t9g19w0g0g2+t18c68-s10v32s36v96s37v34s38v92s39{g17g10>f1g17V0t35g36S113g37S44g35g38S35S80g35g39S35S80S100t11Z?g17c16+t17V0t35g36S113g37S44g35g38S35S80g35g39S35S80S100t11Z?g17c16+t17V0t35g36S113g37S44g35g38S35S80g35g39S35S80S100t11Z?g17c16+t17V0t35g36S113g37S44g35g38S35S80g35g39S35S80S100t11Z?g17c16+s17b4;;;;{g11Zf1g11Ts12g17g12+t13y0s14g14c92=?g13y1s15g15c110=?g9c4+t9g8G?c-2R;g9g13g0-c2+t20w0J:g15c114=?g13h2c28252=?g9c4+t9g8G?c-2R;g9g13g0-c4+t20w0g0g3g5g6g7g19g20g32g33k9s32u33g20s19g12c4+t12c16<?g11c-1g12(&s11b5:g13c4+s17b7;;:g15c34!g15c92!&g15c116!&g15c98!&g15c102!&?c-1R;;;g12c2+t12c16<?g11c-1g12(&s11b2:g13c2+s17b4;;g14c34=?z15g13g0-s20g19g20<?c1s15g9c4+t9g8G?c-2R;g9g20w0g0g3g5g6g7g19g20g32g33k9s32u33;g4g20c1+w0g4g15w4g4g13g16-w8g4g32c1-w12g33R;c-1R}g17c16+s17b0}{g17g18G?c-1R;g17y0s14g14c34=?z15g17g0-s20g19g20<?c1s15g9c4+t9g8G?c-2R;g9g20w0g0g3g5g6g7g19g20g32g33k9s32u33;g4g20c1+w0g4g15w4g4g17g16-w8g4g32c1-w12g33R;g14c92=?g17c1+g18G?c-1R;g17y1s15g15c110=?g9c4+t9g8G?c-2R;g9g17g0-c2+t20w0g0g3g5g6g7g19g20g32g33k9s32u33g20s19:g15c114!g15c34!&g15c92!&g15c116!&g15c98!&g15c102!&?c-1R;;g17c2+s17b1;g14c32<g14c128G|?c-1R;u17b0}c-1`],
 
-  // 1: scanAndInternNew(pRaw, pos, rawEnd, pStartsB, pMeta, pStartsA, n, bareA, pHt, pAIds, pBIds, pIdMeta, unused) -> m
-  // 64B/iter SIMD128 Block-Sync + shared eqBytes k10 + ZERO cntB memFill
-  [[[37, I32], [1, I64], [5, V128]], `
-g4 m0 s13
-g1 g2 G ? c-1 R ; g0 g1 + t18 y0 c34 ! ? c-1 R ;
-g18 c1 + t18 s21 g3 t22 g21 g0 - w0
-g0 g2 + t19 c20 - s20
-z14 z15 g6 g7 - s16 r5,16 s17
-v32 s52 v96 s53 v34 s54 v92 s55
-{
-  g15 g16 < ?
-    r5,15 s23 g17 g23 - s24 g19 g18 - t44 g24 < ? g44 s24 ; z25
-    { g25 c64 + g24 > f1
-      g0 g23 + g25 + t44 V0 g18 g25 + t45 V0 S81
-      g44 V16 g45 V16 S81 S80
-      g44 V32 g45 V32 S81 S80
-      g44 V48 g45 V48 S81 S80 S83 f1
-      g25 c64 + s25 b0 }
-    g25 c32 + g24 L ? g0 g23 + g25 + t44 V0 g18 g25 + t45 V0 S81 g44 V16 g45 V16 S81 S80 S83 Z ? g25 c32 + s25 ; ;
-    g25 c16 + g24 L ? g0 g23 + g25 + V0 g18 g25 + V0 S81 S83 Z ? g25 c16 + s25 ; ;
-    g25 ?
-      g23 g25 + s26 g18 g0 - g23 - s27 a5,15 s28
-      { g15 g16 G f1 g28 m4 t29 g26 > f1
-        g14 c1 + g13 G ? c-2 R ;
-        g22 c4 + t22 g29 g27 + w0
-        x9,15 s30 e10,14 g30 q0 g11 g30 c3 ( + t44 g14 c16 ( g44 m4 c65535 & c1 + | w4
-        u14 u15 g28 c4 + s28 b0 }
-      g0 g22 m0 + s18 ; ;
+  // 1: scanAndInternNew
+  [[[37, I32], [1, I64], [5, V128]], `g4m0s13g1g2G?c-1R;g0g1+t18y0c34!?c-1R;g18c1+t18s21g3t22g21g0-w0g0g2+t19c20-s20z14z15g6g7-s16r5,16s17v32s52v96s53v34s54v92s55{g15g16<?r5,15s23g17g23-s24g19g18-t44g24<?g44s24;z25{g25c64+g24>f1g0g23+g25+t44V0g18g25+t45V0S81g44V16g45V16S81S80g44V32g45V32S81S80g44V48g45V48S81S80S83f1g25c64+s25b0}g25c32+g24L?g0g23+g25+t44V0g18g25+t45V0S81g44V16g45V16S81S80S83Z?g25c32+s25;;g25c16+g24L?g0g23+g25+V0g18g25+V0S81S83Z?g25c16+s25;;g25?g23g25+s26g18g0-g23-s27a5,15s28{g15g16Gf1g28m4t29g26>f1g14c1+g13G?c-2R;g22c4+t22g29g27+w0x9,15s30e10,14g30q0g11g30c3(+t44g14c16(g44m4c65535&c1+|w4u14u15g28c4+s28b0}g0g22m0+s18;;g18g0-s31z49B{g18g20>f1g18V0t51g52S113g53S44g51g54S35S80g51g55S35S80S100t36Z?g18c16+s18b1;{g36Zf1g36Ts37g18g37+t38y0s34g34c92=?g38y1s35g35c110=?g38c2+t18g0-s32b6;g35c114=?g38h2c28252=?g38c4+t18g0-s32b7;:g35c34!g35c92!&g35c116!&g35c98!&g35c102!&?c-1R;;g37c2+t37c16<?g36c-1g37(&s36b2:g38c2+s18b4;;g34c34=?c1s49g38g0-s32g38c1+s18b5;c-1R}g18c16+s18b0}{g18g19G?c-1R;g18y0s34g34c34=?c1s49g18g0-s32u18b3;g34c92=?g18c1+g19G?c-1R;g18y1s35g35c110=?g18c2+t18g0-s32b4;g35c114!g35c34!&g35c92!&g35c116!&g35c98!&g35c102!&?c-1R;g18c2+s18b1;g34c32<g34c128G|?c-1R;u18b0};g49g31g32=&?g4g18g0-w0g4c0w4g4g32g21g0--w8g14R;g14c1+g13G?c-2R;g22c4+t22g32w0g32g31-s33g0g31+s46Bg15g6<?a5,15t44m0s45g44m4g45-g33=?g46g0g45+g33k10?x9,15s30e10,14g30q0g11g30c3(+t44g14c16(g44m4c65535&c1+|w4u15b3;;g15c1+t43g6<?a5,43t44m0s45g44m4g45-g33=?g46g0g45+g33k10?x9,43s30e10,14g30q0g11g30c3(+t44g14c16(g44m4c65535&c1+|w4g15c2+s15b4;;;;H0,31,33,39,44,50g39c65535&s40g39c-65536&s41c65535s30{r8,40t42Zf1g42c-65536&g41=?g42c65535&s43g11g43c3(+m0c16Uc2(g5+t44m0s45g44m4g45-g33=?g46g0g45+g33k10?g43s30b4;;;g40c1+c65535&s40b0}e10,14g30q0g30c65534<?g11g30c3(+t44g14c16(g44m4c65535&c1+|w4g44m0t44c65535&c1=?g44c16Uc1+s15:u15;;;u14g49?g4g18g0-w0g4c1w4g4g32g21g0--w8g14R;b0}c-1`],
 
-  g18 g0 - s31 z49
-  B
-    { g18 g20 > f1
-      g18 V0 t51 g52 S113 g53 S44 g51 g54 S35 S80 g51 g55 S35 S80 S100 t36 Z ? g18 c16 + s18 b1 ;
-      { g36 Z f1 g36 T s37 g18 g37 + t38 y0 s34
-        g34 c92 = ?
-          g38 y1 s35
-          g35 c110 = ? g38 c2 + t18 g0 - s32 b6 ;
-          g35 c114 = ? g38 h2 c28252 = ? g38 c4 + t18 g0 - s32 b7 ;
-          : g35 c34 ! g35 c92 ! & g35 c116 ! & g35 c98 ! & g35 c102 ! & ? c-1 R ; ;
-          g37 c2 + t37 c16 < ? g36 c-1 g37 ( & s36 b2 : g38 c2 + s18 b4 ; ;
-        g34 c34 = ? c1 s49 g38 g0 - s32 g38 c1 + s18 b5 ;
-        c-1 R }
-      g18 c16 + s18 b0 }
-    { g18 g19 G ? c-1 R ; g18 y0 s34
-      g34 c34 = ? c1 s49 g18 g0 - s32 u18 b3 ;
-      g34 c92 = ?
-        g18 c1 + g19 G ? c-1 R ; g18 y1 s35
-        g35 c110 = ? g18 c2 + t18 g0 - s32 b4 ;
-        g35 c114 ! g35 c34 ! & g35 c92 ! & g35 c116 ! & g35 c98 ! & g35 c102 ! & ? c-1 R ;
-        g18 c2 + s18 b1 ;
-      g34 c32 < g34 c128 G | ? c-1 R ; u18 b0 }
-  ;
+  // 2: smallEditDist
+  [[[10, I32]], `{g2g3Gf1g4g5Gf1x0,2x1,4!f1u2u4b0}{g3g2Lf1g5g4Lf1g3c1-s13g5c1-s14x0,13x1,14!f1g13s3g14s5b0}g3g2-s7g5g4-s8g7Z?g8R;g8Z?g7R;g7c1=?x0,2s16g4s14{g14g5Gf1x1,14g16=?g8c1-R;u14b0}g8c1+R;g8c1=?x1,4t16c65534<?g2s13{g13g3Gf1x0,13g16=?g7c1-R;u13b0};g7c1+R;g7g8+s9g9c1+s10a6,10c0w0c1s11{g11g9>f1c0g11-s12{g12g11>f1g10g12+s15g12c0g11-=?g15c1+s16r6,16s13:g12g11!?g15c1-s16r6,16g15c1+s16r6,16<?r6,16s13:g15c1-s16r6,16c1+s13;:g15c1-s16r6,16c1+s13;;g13g12-s14{g13g7Gf1g14g8Gf1g2g13+s16x0,16g4g14+s16x1,16!f1u13u14b0}a6,15g13w0g13g7G?g14g8G?g11R;;g12c2+s12b0}u11b0}g9`],
 
-  g49 g31 g32 = & ? g4 g18 g0 - w0 g4 c0 w4 g4 g32 g21 g0 - - w8 g14 R ;
-  g14 c1 + g13 G ? c-2 R ;
-  g22 c4 + t22 g32 w0
-  g32 g31 - s33 g0 g31 + s46
-  B
-    g15 g6 < ?
-      a5,15 t44 m0 s45 g44 m4 g45 - g33 = ?
-        g46 g0 g45 + g33 k10 ?
-          x9,15 s30 e10,14 g30 q0 g11 g30 c3 ( + t44 g14 c16 ( g44 m4 c65535 & c1 + | w4 u15 b3 ; ;
-      g15 c1 + t43 g6 < ?
-        a5,43 t44 m0 s45 g44 m4 g45 - g33 = ?
-          g46 g0 g45 + g33 k10 ?
-            x9,43 s30 e10,14 g30 q0 g11 g30 c3 ( + t44 g14 c16 ( g44 m4 c65535 & c1 + | w4 g15 c2 + s15 b4 ; ; ; ;
-    H0,31,33,39,44,50 g39 c65535 & s40 g39 c-65536 & s41 c65535 s30
-    { r8,40 t42 Z f1 g42 c-65536 & g41 = ?
-        g42 c65535 & s43 g11 g43 c3 ( + m0 c16 U c2 ( g5 + t44 m0 s45 g44 m4 g45 - g33 = ?
-          g46 g0 g45 + g33 k10 ? g43 s30 b4 ; ; ;
-      g40 c1 + c65535 & s40 b0 }
-    e10,14 g30 q0
-    g30 c65534 < ?
-      g11 g30 c3 ( + t44 g14 c16 ( g44 m4 c65535 & c1 + | w4
-      g44 m0 t44 c65535 & c1 = ? g44 c16 U c1 + s15 : u15 ; ;
-  ;
-  u14
-  g49 ? g4 g18 g0 - w0 g4 c1 w4 g4 g32 g21 g0 - - w8 g14 R ;
-  b0 }
-c-1`],
+  // 3: myersChunk
+  [[[17, I32]], `g3g5+s13g13c1+s14a6,14c0w0g9c0w0g8c0w0c1s15c-1s25c1s16{g16g13>f1a9,16g15w0c0g16-s17{g17g16>f1g14g17+s18g17c0g16->Ig18c1-s26r6,26:c-1;s19g17g16<Ig18c1+s26r6,26:c-1;s20g19c0GIg19g3<Ig19c1+:c-1;:c-1;s21g20c0GIg20g17-c1-g5<Ig20:c-1;:c-1;s22g21c0<?g22c0<?a7,18c-1w0a8,15c-1w0u15g17c2+s17b2;;g21g22GIg21:g22;s23g23g17-s24{g23g3Gf1g24g5Gf1g2g23+s26x0,26g4g24+s26x1,26!f1u23u24b0}a7,18g23w0a8,15g23w0u15g23g3G?g24g5G?g16s25b5;;g17c2+s17b0}g6s26g7s6g26s7u16b0}g3g5-s17g25s16{g16c1<f1g16c1-s26r9,26s27g17c1-s28g17c1+s29g28c0g26-GIg28g26LIg27g28g26+c1)+s18r8,18:c-1;:c-1;s19g29c0g26-GIg29g26LIg27g29g26+c1)+s18r8,18:c-1;:c-1;s20g19c0GIg19g3<Ig19c1+:c-1;:c-1;s21g20c0GIg20g17-c1-g5<Ig20:c-1;:c-1;s22g21g22G?g10g26+c0p0a11,26g2g19+w0a12,26g4g19+g28-w0g28s17:g10g26+c1p0a11,26g2g20+w0a12,26g4g20+g29-w0g29s17;g26s16b0}g25`],
 
-  // 2: smallEditDist(pA, pB, x0, x1, y0, y1, pV) -> d
-  [[[10, I32]], `
-{ g2 g3 G f1 g4 g5 G f1 x0,2 x1,4 ! f1 u2 u4 b0 }
-{ g3 g2 L f1 g5 g4 L f1 g3 c1 - s13 g5 c1 - s14 x0,13 x1,14 ! f1 g13 s3 g14 s5 b0 }
-g3 g2 - s7 g5 g4 - s8 g7 Z ? g8 R ; g8 Z ? g7 R ;
-g7 c1 = ? x0,2 s16 g4 s14 { g14 g5 G f1 x1,14 g16 = ? g8 c1 - R ; u14 b0 } g8 c1 + R ;
-g8 c1 = ? x1,4 t16 c65534 < ? g2 s13 { g13 g3 G f1 x0,13 g16 = ? g7 c1 - R ; u13 b0 } ; g7 c1 + R ;
-g7 g8 + s9 g9 c1 + s10 a6,10 c0 w0 c1 s11
-{ g11 g9 > f1 c0 g11 - s12
-  { g12 g11 > f1 g10 g12 + s15
-    g12 c0 g11 - = ? g15 c1 + s16 r6,16 s13
-    : g12 g11 ! ? g15 c1 - s16 r6,16 g15 c1 + s16 r6,16 < ? r6,16 s13 : g15 c1 - s16 r6,16 c1 + s13 ;
-    : g15 c1 - s16 r6,16 c1 + s13 ; ;
-    g13 g12 - s14
-    { g13 g7 G f1 g14 g8 G f1 g2 g13 + s16 x0,16 g4 g14 + s16 x1,16 ! f1 u13 u14 b0 }
-    a6,15 g13 w0 g13 g7 G ? g14 g8 G ? g11 R ; ; g12 c2 + s12 b0 }
-  u11 b0 } g9`],
+  // 4: writeUint
+  [[[3, I32]], `g1Z?g0c48p0g0c1+R;g0s2g0s3{g1Zf1g3g1c10%c48+p0g1c10Ds1u3b0}g3s0d3{g2g3Gf1g2y0s4g2g3y0p0g3g4p0u2d3b0}g0`],
 
-  // 3: myersChunk(pA, pB, baseA, n, baseB, m, pVP, pVC, pTrace, pOff, pOpKind, pOpX, pOpY) -> d
-  [[[17, I32]], `
-g3 g5 + s13 g13 c1 + s14 a6,14 c0 w0 g9 c0 w0 g8 c0 w0 c1 s15 c-1 s25 c1 s16
-{ g16 g13 > f1 a9,16 g15 w0 c0 g16 - s17
-  { g17 g16 > f1 g14 g17 + s18
-    g17 c0 g16 - > I g18 c1 - s26 r6,26 : c-1 ; s19
-    g17 g16 < I g18 c1 + s26 r6,26 : c-1 ; s20
-    g19 c0 G I g19 g3 < I g19 c1 + : c-1 ; : c-1 ; s21
-    g20 c0 G I g20 g17 - c1 - g5 < I g20 : c-1 ; : c-1 ; s22
-    g21 c0 < ? g22 c0 < ? a7,18 c-1 w0 a8,15 c-1 w0 u15 g17 c2 + s17 b2 ; ;
-    g21 g22 G I g21 : g22 ; s23 g23 g17 - s24
-    { g23 g3 G f1 g24 g5 G f1 g2 g23 + s26 x0,26 g4 g24 + s26 x1,26 ! f1 u23 u24 b0 }
-    a7,18 g23 w0 a8,15 g23 w0 u15 g23 g3 G ? g24 g5 G ? g16 s25 b5 ; ; g17 c2 + s17 b0 }
-  g6 s26 g7 s6 g26 s7 u16 b0 }
-g3 g5 - s17 g25 s16
-{ g16 c1 < f1 g16 c1 - s26 r9,26 s27 g17 c1 - s28 g17 c1 + s29
-  g28 c0 g26 - G I g28 g26 L I g27 g28 g26 + c1 ) + s18 r8,18 : c-1 ; : c-1 ; s19
-  g29 c0 g26 - G I g29 g26 L I g27 g29 g26 + c1 ) + s18 r8,18 : c-1 ; : c-1 ; s20
-  g19 c0 G I g19 g3 < I g19 c1 + : c-1 ; : c-1 ; s21
-  g20 c0 G I g20 g17 - c1 - g5 < I g20 : c-1 ; : c-1 ; s22
-  g21 g22 G ? g10 g26 + c0 p0 a11,26 g2 g19 + w0 a12,26 g4 g19 + g28 - w0 g28 s17
-  : g10 g26 + c1 p0 a11,26 g2 g20 + w0 a12,26 g4 g20 + g29 - w0 g29 s17 ;
-  g26 s16 b0 } g25`],
+  // 5: formatPatch
+  [[[24, I32]], `g11s16z17z18z19g13?g16c34p0u16;z20{g20g10Gf1g17r8,20+s17g18r9,20+s18r6,20s21g20Z?g12c0w0c1s19:g20c1-s37r6,37r8,37+s22g21g22-c6>?g19c1(c1-s37a12,37g20w0g19c1(s37a12,37g20w0u19;;u20b0}g10c0>?g19c1(c1-s37a12,37g10w0;E16,0g16g2k4s16E16,1g16g5k4s16E16,2g16g19k4s16E16,3g16g17k4s16E16,4g16g18k4s16N16,13z23{g23g19Gf1g23c1(s37r12,37s24u37r12,37s25r6,24s32r7,24s33g32c3>Ig32c3-:c0;s26g33g32g26--s27g25c1-s37r6,37r8,37+s34r7,37r9,37+s35g2g34-t36c3>?c3s36;g34g36+s28g35g36+s29g16c64p0g16c32p1g16c2+s16g16g26c1+k4s16g16c32p0u16g16g28g26-k4s16g16c32p0u16g16g27c1+k4s16g16c32p0u16g16g29g27-k4s16N16,13g26s30g24s31{g31g25Gf1r6,31s32r7,31s33r8,31s34r9,31s35{g30g32Gf1g30s37K16,61,0,1,37,14,13,38,39u30b0}z36{g36g34Gf1g32g36+s37K16,45,0,1,37,14,13,38,39u36b0}z36{g36g35Gf1g33g36+s37K16,43,3,4,37,15,13,38,39u36b0}g32g34+s30u31b0}{g30g28Gf1g30s37K16,61,0,1,37,14,13,38,39u30b0}u23b0}g13?g16c34p0u16;g16g11-`],
 
-  // 4: writeUint(dst, val) -> newDst
-  [[[3, I32]], `
-g1 Z ? g0 c48 p0 g0 c1 + R ; g0 s2 g0 s3
-{ g1 Z f1 g3 g1 c10 % c48 + p0 g1 c10 D s1 u3 b0 }
-g3 s0 d3 { g2 g3 G f1 g2 y0 s4 g2 g3 y0 p0 g3 g4 p0 u2 d3 b0 } g0`],
+  // 6: pushChangeWasm
+  [[[2, I32]], `g3c0G?g4c0G?C31t5c0>?g5c1-s6g5C51L?X29,6c0G?X30,6c0G?X27,6X29,6+g1=?X28,6X30,6+g2=?A29,6X29,6g3+w0A30,6X30,6g4+w0R;;;;;;;;C31t5C51G?g0g5c1+W31R;A27,5g1w0A28,5g2w0A29,5g3w0A30,5g4w0g0g5c1+W31`],
 
-  // 5: formatPatch (uses SIMD128 wild-copy K macro!)
-  [[[24, I32]], `
-g11 s16 z17 z18 z19 g13 ? g16 c34 p0 u16 ; z20
-{ g20 g10 G f1 g17 r8,20 + s17 g18 r9,20 + s18 r6,20 s21
-  g20 Z ? g12 c0 w0 c1 s19
-  : g20 c1 - s37 r6,37 r8,37 + s22 g21 g22 - c6 > ?
-      g19 c1 ( c1 - s37 a12,37 g20 w0 g19 c1 ( s37 a12,37 g20 w0 u19 ; ; u20 b0 }
-g10 c0 > ? g19 c1 ( c1 - s37 a12,37 g10 w0 ;
-E16,0 g16 g2 k4 s16 E16,1 g16 g5 k4 s16 E16,2 g16 g19 k4 s16 E16,3 g16 g17 k4 s16 E16,4 g16 g18 k4 s16 N16,13 z23
-{ g23 g19 G f1 g23 c1 ( s37 r12,37 s24 u37 r12,37 s25
-  r6,24 s32 r7,24 s33 g32 c3 > I g32 c3 - : c0 ; s26 g33 g32 g26 - - s27
-  g25 c1 - s37 r6,37 r8,37 + s34 r7,37 r9,37 + s35
-  g2 g34 - t36 c3 > ? c3 s36 ; g34 g36 + s28 g35 g36 + s29
-  g16 c64 p0 g16 c32 p1 g16 c2 + s16 g16 g26 c1 + k4 s16 g16 c32 p0 u16
-  g16 g28 g26 - k4 s16 g16 c32 p0 u16 g16 g27 c1 + k4 s16 g16 c32 p0 u16 g16 g29 g27 - k4 s16 N16,13
-  g26 s30 g24 s31
-  { g31 g25 G f1 r6,31 s32 r7,31 s33 r8,31 s34 r9,31 s35
-    { g30 g32 G f1 g30 s37 K16,61,0,1,37,14,13,38,39 u30 b0 }
-    z36 { g36 g34 G f1 g32 g36 + s37 K16,45,0,1,37,14,13,38,39 u36 b0 }
-    z36 { g36 g35 G f1 g33 g36 + s37 K16,43,3,4,37,15,13,38,39 u36 b0 }
-    g32 g34 + s30 u31 b0 }
-  { g30 g28 G f1 g30 s37 K16,61,0,1,37,14,13,38,39 u30 b0 } u23 b0 }
-g13 ? g16 c34 p0 u16 ; g16 g11 -`],
+  // 7: solveLeafWasm
+  [[[14, I32]], `C0s5C2s6C7s7{g2Zf1g4Zf1x5,1x6,3!f1u1u3d2d4b0}g2c1>g4c1>&?C4s15C6s16z8z17{g8g2Gf1g8g4Gf1g1g2+c1-g8-s10x5,10s9g3g4+c1-g8-s10x6,10g9!f1u8g9g16L?g15g9c3(+t18m0c65535&c1=?g18m4c65535&c1=?g8s17;;;b0}g17?g2g17-s2g4g17-s4;;g2Z?g4c0>?g0g7g1+g7g3+c0g4k6;c0R;g4Z?g0g7g1+g7g3+g2c0k6c0R;g2c1=?g4c1=?g0g7g1+g7g3+c1c1k6c0R;C4x5,1t9c3(+m4c65535&?c1s8{g8g4Gf1g3g8+s10x6,10g9=?g0g7g1+g7g3+c0g8k6g8c1+g4<?g0g7g1+c1+g7g3+g8+c1+c0g4g8-c1-k6;c0R;u8b0};g0g7g1+g7g3+c1g4k6c0R;g4c1=?x6,3t9c65534<?c1s8{g8g2Gf1g1g8+s10x5,10g9=?g0g7g1+g7g3+g8c0k6g8c1+g2<?g0g7g1+g8+c1+g7g3+c1+g2g8-c1-c0k6;c0R;u8b0};g0g7g1+g7g3+g2c1k6c0R;g2g4+C52>?g0c1W50g0g1g3c0g2-c0g4-k6c0R;C23s11C24s12C25s13g5g6g1g2g3g4C20C21C26C22g11g12g13k3s10z8{g8g10Gf1o11,8s14g0g7r12,8+g7r13,8+g14Zg14c1=k6u8b0}c0`],
 
-  // 6: pushChangeWasm(ctx, o, p, dels, ins)
-  [[[2, I32]], `
-g3 c0 G ? g4 c0 G ? C31 t5 c0 > ? g5 c1 - s6
-  g5 C51 L ? X29,6 c0 G ? X30,6 c0 G ? X27,6 X29,6 + g1 = ? X28,6 X30,6 + g2 = ?
-    A29,6 X29,6 g3 + w0 A30,6 X30,6 g4 + w0 R ; ; ; ; ; ; ; ;
-C31 t5 C51 G ? g0 g5 c1 + W31 R ;
-A27,5 g1 w0 A28,5 g2 w0 A29,5 g3 w0 A30,5 g4 w0 g0 g5 c1 + W31`],
+  // 8: solveCertifiedWasm
+  [[[60, I32]], `C0s1C1s2C2s3C3s4C4s5C6s7C7s8C9s9C42s10C43s11C46s12C16s45C17s46C18s47C44s48C47s49C48s50g0c0W31g0g2g4+W49g0c0W50g9c0g7c3Uc4+Fg2g4+c128L?g0c0g2c0g4k7c0<?c-1R;C31R;C8?z16{g16g4Gf1x3,16t17g7L?g5g17c3(+t27m0c65535&c1=?g27m4c65535&c1=?g27g16g8+c16(c1|w4;;;u16b0};z14z40z15{g15g2Gf1x1,15s17g5g17c3(+t27m0c65535&c1=?g27m4t27c65535&c1=?g14g50G?c-5R;g27c16Ug8-s16c1s25c1s24c1s26{g15g25+t27g2Gf1g16g25+t53g4Gf1x1,27t17x3,53!f1u25g5g17c3(+t53m0c65535&c1=?g53m4c65535&c1=?u24g25s26;;b0}A10,14g15w0A11,14g16w0A12,14g26w0A13,14g24w0C15g14+c0p0g16g26+c1-s51g40Z?A14,14c-1w0g45g51w0g46g24w0g47g14w0c1s40:g40c1-s27g16r45,27>?A14,14r47,27w0a45,40g51w0a46,40r46,27g24+w0a47,40g14w0u40:z21g40s22{g21g22Gf1g21g22+c1Us23r45,23g16<?g23c1+s21:g23s22;b0}g21c1-t27c0G?r46,27g24+s41A14,14r47,27w0:g24s41A14,14c-1w0;z21g40s22{g21g22Gf1g21g22+c1Us23r45,23g51L?g23c1+s21:g23s22;b0}g21c1-s27Bg27c0G?r46,27g41Gf1;g27c0GIr45,27g51=Ig27:g27c1+;:c0;s52g27c1+s53{g53g40Gf1r46,53g41>f1u53b0}g40g53-t54c0>?g52c1+t27g53!?a45,27a45,53g54c2(Ma46,27a46,53g54c2(Ma47,27a47,53g54c2(M;;a45,52g51w0a46,52g41w0a47,52g14w0g52c1+g54+s40;;;u14g15g25+s15b2;;u15b0}g40Z?c-1R;g40c1-s27r46,27c4<?c-1R;r47,27s44z13g44s18{g18c0<f1u13X14,18s18b0}g13s15g44s18{g15c1<f1C15g18+c1p0a10,15X10,18w0a11,15X11,18w0a48,15X12,18w0X13,18t24A45,15g24w0a12,15g24w0a49,15g15w0X14,18s18d15b0}g13c1+s27a49,27g27w0z19z15{g15g14Gf1C15g15+y0Z?X10,15s29X11,15s30X12,15s25X13,15s24{g19g13Gf1g19c1+s27r10,27g29Gf1u19b0}z21g13s22{g21g22Gf1g21g22+c1+c1Us23r11,23g30<?g23s21:g23c1-s22;b0}g21s20g19g20<?g19c1+s21g20s22:g20c1+s21g19s22;g21g22L?z41g21s18{g41g24Gf1g18s27{g27g13>f1r12,27c0>f1r49,27s27b0}g18s53{g53g27Gf1r49,53s54a49,53g27w0g54s53b0}g27g22>f1r12,27s42g24g41-s43g42g43<?g42s43;a12,27g42g43-t42w0g41g43+s41g42Z?a49,27g27c1+w0g27c1+s18:g27s18;b0}g41c0>?z16z38{g38g41Gf1g16g25Gf1g29g16+s27x1,27s17g5g17c3(+t27m0c65535&c1=?g27m4c65535&c1=?g9g17c3U+t27g27y0c1g17c7&(|p0u38;;u16b0};;;u15b0}z28z39z15{g15g13>f1g15Z?z29z30:r10,15r48,15+s29r11,15r48,15+s30;g15g13=?g2s33g4s34:g15c1+s27r10,27s33r11,27s34;g29g33!g30g34!|?{g29g33Gf1g30g34Gf1x1,29x3,30!f1u29u30b0}g33s31g34s32{g31g29Lf1g32g30Lf1g31c1-s21g32c1-s22x1,21x3,22!f1g21s31g22s32b0}g31g29-s35g32g30-s36g35g36|?g35g36+c900>?c-2R;g35Z?g36s37:g36Z?g35s37:g35c1=g36c1=&?c2s37:g1g3g29g31g30g32C19k2s37;;;z38g29s16{g16g31Gf1x1,16s17g5g17c3(+m4c65535&Z?u38:g9g17c3U+y0c1g17c7&(&?u38;;u16b0}g30s16{g16g32Gf1x3,16t17c65534G?u38:g9g17c3U+y0c1g17c7&(&?u38;;u16b0}A32,28g29w0A33,28g30w0A34,28g33w0A35,28g34w0A36,28g37g38-w0A37,28g15w0A38,28g15c1+w0g39g37+s39u28;;u15b0}g0g39W49g28Z?c0R;z15{g15g28>f1g15Z?c1s21:g15c1-s27X38,27s21;g15g28=?g13s22:X37,15s22;z41g21s16{g16g22>f1g41r12,16+s41u16b0}A39,15g41c1(w0u15b0}C40c0w0c1s15{g15g28>f1g15c1-s27X40,27X39,27-t41c0<?z41;A40,15g41X36,27+w0u15b0}A41,28c0w0g28c1-s15{g15c0<f1g15c1+s27X41,27X39,27-t41c0<?z41;A41,15g41X36,15+w0d15b0}z43X32,43s29X33,43s30c1s15{g15g28>f1g15g28=Ic1:X39,15X40,15X41,15+>;?g15c1-s27g15g28=?g2s33g4s34:X34,27s33X35,27s34;g33g29-s35g34g30-s36g43Zg15g28=&g35g36+C52>&?c-3R;g35Z?g36c0>?g0g8g29+g8g30+c0g36k6;:g36Z?g0g8g29+g8g30+g35c0k6:g35c1=g36c1=&?g0g8g29+g8g30+c1c1k6:g0g29g35g30g36k7c0<?c-4R;;;;g15g28<?g15s43X32,15s29X33,15s30;;u15b0}C31`],
 
-  // 7: solveLeafWasm(ctx, baseA, cn, baseB, cm) -> i32 (chunkSum capped by ctx[52]=250 fast path)
-  [[[14, I32]], `
-C0 s5 C2 s6 C7 s7
-{ g2 Z f1 g4 Z f1 x5,1 x6,3 ! f1 u1 u3 d2 d4 b0 }
-g2 c1 > g4 c1 > & ?
-  C4 s15 C6 s16 z8 z17
-  { g8 g2 G f1 g8 g4 G f1 g1 g2 + c1 - g8 - s10 x5,10 s9 g3 g4 + c1 - g8 - s10 x6,10 g9 ! f1
-    u8 g9 g16 L ? g15 g9 c3 ( + t18 m0 c65535 & c1 = ? g18 m4 c65535 & c1 = ? g8 s17 ; ; ; b0 }
-  g17 ? g2 g17 - s2 g4 g17 - s4 ; ;
-g2 Z ? g4 c0 > ? g0 g7 g1 + g7 g3 + c0 g4 k6 ; c0 R ;
-g4 Z ? g0 g7 g1 + g7 g3 + g2 c0 k6 c0 R ;
-g2 c1 = ?
-  g4 c1 = ? g0 g7 g1 + g7 g3 + c1 c1 k6 c0 R ;
-  C4 x5,1 t9 c3 ( + m4 c65535 & ? c1 s8
-    { g8 g4 G f1 g3 g8 + s10 x6,10 g9 = ?
-        g0 g7 g1 + g7 g3 + c0 g8 k6
-        g8 c1 + g4 < ? g0 g7 g1 + c1 + g7 g3 + g8 + c1 + c0 g4 g8 - c1 - k6 ; c0 R ; u8 b0 } ;
-  g0 g7 g1 + g7 g3 + c1 g4 k6 c0 R ;
-g4 c1 = ?
-  x6,3 t9 c65534 < ? c1 s8
-    { g8 g2 G f1 g1 g8 + s10 x5,10 g9 = ?
-        g0 g7 g1 + g7 g3 + g8 c0 k6
-        g8 c1 + g2 < ? g0 g7 g1 + g8 + c1 + g7 g3 + c1 + g2 g8 - c1 - c0 k6 ; c0 R ; u8 b0 } ;
-  g0 g7 g1 + g7 g3 + g2 c1 k6 c0 R ;
-g2 g4 + C52 > ? g0 c1 W50 g0 g1 g3 c0 g2 - c0 g4 - k6 c0 R ;
-C23 s11 C24 s12 C25 s13 g5 g6 g1 g2 g3 g4 C20 C21 C26 C22 g11 g12 g13 k3 s10 z8
-{ g8 g10 G f1 o11,8 s14 g0 g7 r12,8 + g7 r13,8 + g14 Z g14 c1 = k6 u8 b0 } c0`],
+  // 9: internOldLine
+  [[[10, I32], [1, I64]], `g6g5-s9H0,5,9,10,15,19g10c65535&s11g10c-65536&s12g0g5+s17{r2,11t13Z?a2,11g12g7|w0g4g7c3(+t15g8c16(c1|w0g15c0w4e3,8g7q0g7c1+R;g13c-65536&g12=?g13c65535&s14g4g14c3(+t15m0c16Uc2(g1+t16m0s18g16m4g18-g9=?g17g0g18+g9k10?g15g15m0c1+w0e3,8g14q0g7R;;;g11c1+c65535&s11b0}g7`],
 
-  // 8: solveCertifiedWasm(ctx) -> numCh
-  [[[60, I32]], `
-C0 s1 C1 s2 C2 s3 C3 s4 C4 s5 C6 s7 C7 s8 C9 s9
-C42 s10 C43 s11 C46 s12 C16 s45 C17 s46 C18 s47 C44 s48 C47 s49 C48 s50
-g0 c0 W31 g0 g2 g4 + W49 g0 c0 W50
-g9 c0 g7 c3 U c4 + F
-g2 g4 + c128 L ? g0 c0 g2 c0 g4 k7 c0 < ? c-1 R ; C31 R ;
-C8 ?
-  z16 { g16 g4 G f1 x3,16 t17 g7 L ? g5 g17 c3 ( + t27 m0 c65535 & c1 = ? g27 m4 c65535 & c1 = ?
-    g27 g16 g8 + c16 ( c1 | w4 ; ; ; u16 b0 } ;
-z14 z40 z15
-{ g15 g2 G f1 x1,15 s17 g5 g17 c3 ( + t27 m0 c65535 & c1 = ? g27 m4 t27 c65535 & c1 = ?
-    g14 g50 G ? c-5 R ; g27 c16 U g8 - s16 c1 s25 c1 s24 c1 s26
-    { g15 g25 + t27 g2 G f1 g16 g25 + t53 g4 G f1 x1,27 t17 x3,53 ! f1 u25
-      g5 g17 c3 ( + t53 m0 c65535 & c1 = ? g53 m4 c65535 & c1 = ? u24 g25 s26 ; ; b0 }
-    A10,14 g15 w0 A11,14 g16 w0 A12,14 g26 w0 A13,14 g24 w0 C15 g14 + c0 p0 g16 g26 + c1 - s51
-    g40 Z ? A14,14 c-1 w0 g45 g51 w0 g46 g24 w0 g47 g14 w0 c1 s40
-    : g40 c1 - s27 g16 r45,27 > ?
-        A14,14 r47,27 w0 a45,40 g51 w0 a46,40 r46,27 g24 + w0 a47,40 g14 w0 u40
-      : z21 g40 s22 { g21 g22 G f1 g21 g22 + c1 U s23 r45,23 g16 < ? g23 c1 + s21 : g23 s22 ; b0 }
-        g21 c1 - t27 c0 G ? r46,27 g24 + s41 A14,14 r47,27 w0 : g24 s41 A14,14 c-1 w0 ;
-        z21 g40 s22 { g21 g22 G f1 g21 g22 + c1 U s23 r45,23 g51 L ? g23 c1 + s21 : g23 s22 ; b0 }
-        g21 c1 - s27
-        B g27 c0 G ? r46,27 g41 G f1 ;
-          g27 c0 G I r45,27 g51 = I g27 : g27 c1 + ; : c0 ; s52 g27 c1 + s53
-          { g53 g40 G f1 r46,53 g41 > f1 u53 b0 }
-          g40 g53 - t54 c0 > ? g52 c1 + t27 g53 ! ?
-            a45,27 a45,53 g54 c2 ( M a46,27 a46,53 g54 c2 ( M a47,27 a47,53 g54 c2 ( M ; ;
-          a45,52 g51 w0 a46,52 g41 w0 a47,52 g14 w0 g52 c1 + g54 + s40 ; ; ;
-    u14 g15 g25 + s15 b2 ; ; u15 b0 }
-g40 Z ? c-1 R ; g40 c1 - s27 r46,27 c4 < ? c-1 R ; r47,27 s44
-z13 g44 s18 { g18 c0 < f1 u13 X14,18 s18 b0 }
-g13 s15 g44 s18
-{ g15 c1 < f1 C15 g18 + c1 p0 a10,15 X10,18 w0 a11,15 X11,18 w0 a48,15 X12,18 w0
-  X13,18 t24 A45,15 g24 w0 a12,15 g24 w0 a49,15 g15 w0 X14,18 s18 d15 b0 }
-g13 c1 + s27 a49,27 g27 w0
-z19 z15
-{ g15 g14 G f1 C15 g15 + y0 Z ?
-    X10,15 s29 X11,15 s30 X12,15 s25 X13,15 s24
-    { g19 g13 G f1 g19 c1 + s27 r10,27 g29 G f1 u19 b0 }
-    z21 g13 s22 { g21 g22 G f1 g21 g22 + c1 + c1 U s23 r11,23 g30 < ? g23 s21 : g23 c1 - s22 ; b0 }
-    g21 s20 g19 g20 < ? g19 c1 + s21 g20 s22 : g20 c1 + s21 g19 s22 ;
-    g21 g22 L ?
-      z41 g21 s18
-      { g41 g24 G f1 g18 s27
-        { g27 g13 > f1 r12,27 c0 > f1 r49,27 s27 b0 }
-        g18 s53 { g53 g27 G f1 r49,53 s54 a49,53 g27 w0 g54 s53 b0 }
-        g27 g22 > f1
-        r12,27 s42 g24 g41 - s43 g42 g43 < ? g42 s43 ;
-        a12,27 g42 g43 - t42 w0 g41 g43 + s41
-        g42 Z ? a49,27 g27 c1 + w0 g27 c1 + s18 : g27 s18 ; b0 }
-      g41 c0 > ? z16 z38
-        { g38 g41 G f1 g16 g25 G f1 g29 g16 + s27 x1,27 s17
-            g5 g17 c3 ( + t27 m0 c65535 & c1 = ? g27 m4 c65535 & c1 = ?
-              g9 g17 c3 U + t27 g27 y0 c1 g17 c7 & ( | p0 u38 ; ; u16 b0 } ; ; ; u15 b0 }
-z28 z39 z15
-{ g15 g13 > f1
-  g15 Z ? z29 z30 : r10,15 r48,15 + s29 r11,15 r48,15 + s30 ;
-  g15 g13 = ? g2 s33 g4 s34 : g15 c1 + s27 r10,27 s33 r11,27 s34 ;
-  g29 g33 ! g30 g34 ! | ?
-    { g29 g33 G f1 g30 g34 G f1 x1,29 x3,30 ! f1 u29 u30 b0 }
-    g33 s31 g34 s32
-    { g31 g29 L f1 g32 g30 L f1 g31 c1 - s21 g32 c1 - s22 x1,21 x3,22 ! f1 g21 s31 g22 s32 b0 }
-    g31 g29 - s35 g32 g30 - s36 g35 g36 | ?
-      g35 g36 + c900 > ? c-2 R ;
-      g35 Z ? g36 s37 : g36 Z ? g35 s37 : g35 c1 = g36 c1 = & ? c2 s37 : g1 g3 g29 g31 g30 g32 C19 k2 s37 ; ; ;
-      z38 g29 s16
-      { g16 g31 G f1 x1,16 s17 g5 g17 c3 ( + m4 c65535 & Z ? u38 : g9 g17 c3 U + y0 c1 g17 c7 & ( & ? u38 ; ; u16 b0 }
-      g30 s16
-      { g16 g32 G f1 x3,16 t17 c65534 G ? u38 : g9 g17 c3 U + y0 c1 g17 c7 & ( & ? u38 ; ; u16 b0 }
-      A32,28 g29 w0 A33,28 g30 w0 A34,28 g33 w0 A35,28 g34 w0
-      A36,28 g37 g38 - w0 A37,28 g15 w0 A38,28 g15 c1 + w0 g39 g37 + s39 u28 ; ; u15 b0 }
-g0 g39 W49 g28 Z ? c0 R ;
-z15
-{ g15 g28 > f1
-  g15 Z ? c1 s21 : g15 c1 - s27 X38,27 s21 ;
-  g15 g28 = ? g13 s22 : X37,15 s22 ;
-  z41 g21 s16 { g16 g22 > f1 g41 r12,16 + s41 u16 b0 }
-  A39,15 g41 c1 ( w0 u15 b0 }
-C40 c0 w0 c1 s15
-{ g15 g28 > f1 g15 c1 - s27 X40,27 X39,27 - t41 c0 < ? z41 ; A40,15 g41 X36,27 + w0 u15 b0 }
-A41,28 c0 w0 g28 c1 - s15
-{ g15 c0 < f1 g15 c1 + s27 X41,27 X39,27 - t41 c0 < ? z41 ; A41,15 g41 X36,15 + w0 d15 b0 }
-z43 X32,43 s29 X33,43 s30 c1 s15
-{ g15 g28 > f1
-  g15 g28 = I c1 : X39,15 X40,15 X41,15 + > ; ?
-    g15 c1 - s27 g15 g28 = ? g2 s33 g4 s34 : X34,27 s33 X35,27 s34 ;
-    g33 g29 - s35 g34 g30 - s36
-    g43 Z g15 g28 = & g35 g36 + C52 > & ? c-3 R ;
-    g35 Z ? g36 c0 > ? g0 g8 g29 + g8 g30 + c0 g36 k6 ;
-    : g36 Z ? g0 g8 g29 + g8 g30 + g35 c0 k6
-    : g35 c1 = g36 c1 = & ? g0 g8 g29 + g8 g30 + c1 c1 k6
-    : g0 g29 g35 g30 g36 k7 c0 < ? c-4 R ; ; ; ;
-    g15 g28 < ? g15 s43 X32,15 s29 X33,15 s30 ; ;
-  u15 b0 }
-C31`],
+  // 10: eqBytes
+  [[[1, I32]], `g2c16G?z3{g3c16+g2Gf1g0g3+V0g1g3+V0S81S83?c0R;g3c16+s3b0}g2c16-s3g0g3+V0g1g3+V0S81S83ZR;g2c8G?g0m0g1m0!?c0R;g0m4g1m4!?c0R;g2c8-s3g0g3+m0g1g3+m0!?c0R;g0g3+m4g1g3+m4=R;g2c4G?g0m0g1m0!?c0R;g2c4-s3g0g3+m0g1g3+m0=R;z3{g3g2Gf1g0g3+y0g1g3+y0!?c0R;u3b0}c1`],
 
-  // 9: internOldLine(pRaw, pStartsA, pHt, pAIds, pIdMeta, s, e, nextId, lineIdx) -> newNextId
-  [[[10, I32], [1, I64]], `
-g6 g5 - s9 H0,5,9,10,15,19 g10 c65535 & s11 g10 c-65536 & s12 g0 g5 + s17
-{ r2,11 t13 Z ?
-    a2,11 g12 g7 | w0 g4 g7 c3 ( + t15 g8 c16 ( c1 | w0 g15 c0 w4 e3,8 g7 q0 g7 c1 + R ;
-  g13 c-65536 & g12 = ?
-    g13 c65535 & s14 g4 g14 c3 ( + t15 m0 c16 U c2 ( g1 + t16 m0 s18 g16 m4 g18 - g9 = ?
-      g17 g0 g18 + g9 k10 ?
-        g15 g15 m0 c1 + w0 e3,8 g14 q0 g7 R ; ; ;
-  g11 c1 + c65535 & s11 b0 }
-g7`],
-
-  // 10: eqBytes(p1, p2, len) -> 0|1 (shared SIMD128 byte equality -> -1.1 KB WASM!)
-  [[[1, I32]], `
-g2 c16 G ?
-  z3 { g3 c16 + g2 G f1 g0 g3 + V0 g1 g3 + V0 S81 S83 ? c0 R ; g3 c16 + s3 b0 }
-  g2 c16 - s3 g0 g3 + V0 g1 g3 + V0 S81 S83 Z R ;
-g2 c8 G ?
-  g0 m0 g1 m0 ! ? c0 R ; g0 m4 g1 m4 ! ? c0 R ;
-  g2 c8 - s3 g0 g3 + m0 g1 g3 + m0 ! ? c0 R ; g0 g3 + m4 g1 g3 + m4 = R ;
-g2 c4 G ?
-  g0 m0 g1 m0 ! ? c0 R ; g2 c4 - s3 g0 g3 + m0 g1 g3 + m0 = R ;
-z3 { g3 g2 G f1 g0 g3 + y0 g1 g3 + y0 ! ? c0 R ; u3 b0 } c1`],
+  // 11: trimSolveAndFormat(ctx, n, m, pOutFmt, outCap, jsonMode, oldBareIdx, newBareIdx) -> outLen (<0 => JS fallback)
+  [[[20, I32]], `
+C53s14C54s15C4s16C55s24C56s25
+g1g2<Ig1:g2;s8z9
+{g9g8Gf1x14,9t13x15,9!f1g16g13c3(+s17g17g17m0c1-w0g17g17m4c1-w4u9b0}
+g9g1=g9g2=&?
+  C58g24g1C58g25g2C27C28C29C30c0g3C57g5c-1c-1k5R;
+z10g8g9-s17
+{g10g17Gf1g1c1-g10-s19x14,19t13g2c1-g10-s19x15,19!f1g16g13c3(+s19g19g19m0c1-w0g19g19m4c1-w4u10b0}
+g1g9-g10-s11g2g9-g10-s12
+g0g14g9c1(+W0g0g11W1g0g15g9c1(+W2g0g12W3g0g9W7g0g10W8
+g11Z?
+  C27g9w0C28g9w0C29c0w0C30g12w0c1s18
+: g12Z?
+  C27g9w0C28g9w0C29g11w0C30c0w0c1s18
+: g0k8t18c0<?g18R;g18C59G?c-6R;C50?c-6R;;;
+z26z27z19
+{g19g18Gf1
+  X27,19s20X28,19s21X29,19s22X30,19s23
+  g20c3>Ig20c3-:c0;s17
+  g20g22+c3+t13g1<Ig13:g1;s13
+  g27g13g17-g23++s27
+  g26r24,13r24,17-+g21g23+s13r25,13r25,21-+s26u19b0}
+g26g27c4*+g18c72*+c2048+g4>?c-7R;
+C58g24g1C58g25g2C27C28C29C30g18g3C57g5g6g7k5`],
 ];
 
-const JSON_WASM_TYPES = [
-  [8, 1], [13, 1], [7, 1], [13, 1], [2, 1], [16, 1], [5, 0], [5, 1], [1, 1], [9, 1], [3, 1],
-];
+const JSON_WASM_TYPES = [[8,1],[13,1],[7,1],[13,1],[2,1],[16,1],[5,0],[5,1],[1,1],[9,1],[3,1],[8,1]];
 const JSON_WASM_EXPORTS = [
-  ['scanAndInternOld', 0], ['scanAndInternNew', 1], ['formatPatch', 5], ['solveCertifiedWasm', 8],
+  ['scanAndInternOld',0],['scanAndInternNew',1],['formatPatch',5],['solveCertifiedWasm',8],['trimSolveAndFormat',11],
 ];
 
-function buildWasmBinary(funcs, types, exportsList) {
-  const out = new Uint8Array(20480), sec = new Uint8Array(18432), fn = new Uint8Array(8192);
-  let p = 8;
+// Also make buildWasmBinary completely closure-free
+function wStrAt(out, pos, s) { pos = writeUleb(out, pos, s.length); for (let i = 0; i < s.length; i++) out[pos++] = s.charCodeAt(i); return pos; }
+function buildWasmBinary(funcs, types, exportsList, initPages) {
+  const pages = initPages || INIT_PAGES;
+  const out = new Uint8Array(16384);
+  let p = 8, lp = 0, st = 0, len = 0;
   out[0] = 0; out[1] = 0x61; out[2] = 0x73; out[3] = 0x6d; out[4] = 1;
-  const pushSec = (id, len) => { out[p++] = id; p = writeUleb(out, p, len); out.set(sec.subarray(0, len), p); p += len; };
-  const wStr = (u, pos, s) => { pos = writeUleb(u, pos, s.length); for (let i = 0; i < s.length; i++) u[pos++] = s.charCodeAt(i); return pos; };
 
-  let sp = writeUleb(sec, 0, types.length);
+  out[p++] = 1; lp = p; p += 3; st = p;
+  p = writeUleb(out, p, types.length);
   for (let i = 0; i < types.length; i++) {
-    const [np, nr] = types[i];
-    sec[sp++] = 0x60; sp = writeUleb(sec, sp, np);
-    for (let j = 0; j < np; j++) sec[sp++] = I32;
-    sp = writeUleb(sec, sp, nr);
-    for (let j = 0; j < nr; j++) sec[sp++] = I32;
+    const [np, nr] = types[i]; out[p++] = 0x60; p = writeUleb(out, p, np);
+    for (let j = 0; j < np; j++) out[p++] = I32;
+    p = writeUleb(out, p, nr);
+    for (let j = 0; j < nr; j++) out[p++] = I32;
   }
-  pushSec(1, sp);
+  len = p - st; out[lp] = (len & 0x7f) | 0x80; out[lp+1] = ((len >>> 7) & 0x7f) | 0x80; out[lp+2] = len >>> 14;
 
-  sp = 0; sec[sp++] = 1; sp = wStr(sec, sp, 'env'); sp = wStr(sec, sp, 'mem');
-  sec[sp++] = 2; sec[sp++] = 1; sp = writeUleb(sec, sp, INIT_PAGES); sp = writeUleb(sec, sp, 8192);
-  pushSec(2, sp);
+  out[p++] = 2; lp = p; p += 3; st = p;
+  out[p++] = 1; p = wStrAt(out, p, 'env'); p = wStrAt(out, p, 'mem');
+  out[p++] = 2; out[p++] = 1; p = writeUleb(out, p, pages); p = writeUleb(out, p, 8192);
+  len = p - st; out[lp] = (len & 0x7f) | 0x80; out[lp+1] = ((len >>> 7) & 0x7f) | 0x80; out[lp+2] = len >>> 14;
 
-  sp = writeUleb(sec, 0, funcs.length);
-  for (let i = 0; i < funcs.length; i++) sec[sp++] = i;
-  pushSec(3, sp);
+  out[p++] = 3; lp = p; p += 3; st = p;
+  p = writeUleb(out, p, funcs.length);
+  for (let i = 0; i < funcs.length; i++) out[p++] = i;
+  len = p - st; out[lp] = (len & 0x7f) | 0x80; out[lp+1] = ((len >>> 7) & 0x7f) | 0x80; out[lp+2] = len >>> 14;
 
-  sp = writeUleb(sec, 0, exportsList.length);
-  for (let i = 0; i < exportsList.length; i++) { sp = wStr(sec, sp, exportsList[i][0]); sec[sp++] = 0; sec[sp++] = exportsList[i][1]; }
-  pushSec(7, sp);
+  out[p++] = 7; lp = p; p += 3; st = p;
+  p = writeUleb(out, p, exportsList.length);
+  for (let i = 0; i < exportsList.length; i++) { p = wStrAt(out, p, exportsList[i][0]); out[p++] = 0; out[p++] = exportsList[i][1]; }
+  len = p - st; out[lp] = (len & 0x7f) | 0x80; out[lp+1] = ((len >>> 7) & 0x7f) | 0x80; out[lp+2] = len >>> 14;
 
-  sp = writeUleb(sec, 0, funcs.length);
+  out[p++] = 10; lp = p; p += 3; st = p;
+  p = writeUleb(out, p, funcs.length);
   for (let i = 0; i < funcs.length; i++) {
     const [locals, src] = funcs[i];
-    let fp = writeUleb(fn, 0, locals.length);
-    for (let j = 0; j < locals.length; j++) { fp = writeUleb(fn, fp, locals[j][0]); fn[fp++] = locals[j][1]; }
-    fp = decodeAsm(src, fn, fp);
-    fn[fp++] = 0x0b;
-    sp = writeUleb(sec, sp, fp); sec.set(fn.subarray(0, fp), sp); sp += fp;
+    const flp = p; p += 2; const fStart = p;
+    p = writeUleb(out, p, locals.length);
+    for (let j = 0; j < locals.length; j++) { p = writeUleb(out, p, locals[j][0]); out[p++] = locals[j][1]; }
+    p = decodeAsm(src, out, p); out[p++] = 0x0b;
+    const flen = p - fStart; out[flp] = (flen & 0x7f) | 0x80; out[flp+1] = flen >>> 7;
   }
-  pushSec(10, sp);
+  len = p - st; out[lp] = (len & 0x7f) | 0x80; out[lp+1] = ((len >>> 7) & 0x7f) | 0x80; out[lp+2] = len >>> 14;
   return out.subarray(0, p);
 }
 
-let wasmCore = null;
+let wasmCore = null, cachedBuf = null, cachedNodeBuf = null, cachedI32 = null, cachedU16 = null, cachedU8 = null;
 function getWasmCore() {
   if (wasmCore !== null) return wasmCore;
   const memory = new WebAssembly.Memory({ initial: INIT_PAGES, maximum: 8192 });
-  const mod = new WebAssembly.Module(buildWasmBinary(JSON_WASM_FUNCS, JSON_WASM_TYPES, JSON_WASM_EXPORTS));
-  const inst = new WebAssembly.Instance(mod, { env: { mem: memory } });
-  wasmCore = { memory, exports: inst.exports };
+  const mod = new WebAssembly.Module(buildWasmBinary(JSON_WASM_FUNCS, JSON_WASM_TYPES, JSON_WASM_EXPORTS, INIT_PAGES));
+  wasmCore = { memory, exports: new WebAssembly.Instance(mod, { env: { mem: memory } }).exports };
   return wasmCore;
 }
-
-let cachedBuf = null, cachedNodeBuf = null, cachedI32 = null, cachedU16 = null, cachedU8 = null;
-
 function ensureWasmMem(needBytes) {
   if (wasmCore === null) wasmCore = getWasmCore();
   const mem = wasmCore.memory;
@@ -724,14 +394,7 @@ function ensureWasmMem(needBytes) {
 function getViews() { return { nodeBuf: cachedNodeBuf, i32: cachedI32, u16: cachedU16, u8: cachedU8 }; }
 function align8(x) { return (x + 7) & ~7; }
 
-// ============================================================================
-// Overlaid Solver + Streaming Formatter (fits inside 4.25 MiB!)
-// ============================================================================
-
-function runCertifiedSlotPass(
-  wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta,
-  maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, maxSlots, chCap, chunkMaxSum,
-) {
+function packCtxLayout(pCtx, pIdMeta, maxId, scratchBase, pChO, pChP, pChDels, pChIns, maxSlots, chCap, chunkMaxSum, pAIdsBase, pBIdsBase, pStartsA, pStartsB, pHunkBounds, pRaw) {
   const rSlots = maxSlots + 4;
   const pPaidBits = scratchBase;
   const pUA = align8(pPaidBits + (maxId >>> 3) + 16), pUB = align8(pUA + rSlots * 4), pUSpan = align8(pUB + rSlots * 4);
@@ -745,12 +408,11 @@ function runCertifiedSlotPass(
   const pGS = align8(pGRawY1 + rSlots * 4), pGLAnc = align8(pGS + rSlots * 4), pGRAnc = align8(pGLAnc + rSlots * 4);
   const pBlkA = align8(pGRAnc + rSlots * 4), pKadL = align8(pBlkA + rSlots * 4), pKadR = align8(pKadL + rSlots * 4);
   const pChunkTr = align8(pKadR + rSlots * 4);
-  const trBytes = ((chunkMaxSum + 2) * (chunkMaxSum + 3)) << 1; // exact trace bytes needed (130 KB for 250!)
-  ensureWasmMem(align8(pChunkTr + trBytes));
+  const needEnd = align8(pChunkTr + (((chunkMaxSum + 2) * (chunkMaxSum + 3)) << 1));
+  ensureWasmMem(needEnd);
 
   const i32 = cachedI32, cb = pCtx >> 2;
-  i32[cb+0]=pAIdsMid; i32[cb+1]=midN; i32[cb+2]=pBIdsMid; i32[cb+3]=midM; i32[cb+4]=pIdMeta; i32[cb+5]=0;
-  i32[cb+6]=maxId; i32[cb+7]=prefix; i32[cb+8]=suffix; i32[cb+9]=pPaidBits;
+  i32[cb+4]=pIdMeta; i32[cb+5]=0; i32[cb+6]=maxId; i32[cb+9]=pPaidBits;
   i32[cb+10]=pUA; i32[cb+11]=pUB; i32[cb+12]=pUSpan; i32[cb+13]=pUW; i32[cb+14]=pUPrev; i32[cb+15]=pUInLis;
   i32[cb+16]=pFrontB; i32[cb+17]=pFrontW; i32[cb+18]=pFrontRun;
   i32[cb+19]=pSmallV; i32[cb+20]=pChunkVP; i32[cb+21]=pChunkVC; i32[cb+22]=pChunkOff; i32[cb+23]=pOpKind;
@@ -760,98 +422,9 @@ function runCertifiedSlotPass(
   i32[cb+37]=pGLAnc; i32[cb+38]=pGRAnc; i32[cb+39]=pBlkA; i32[cb+40]=pKadL; i32[cb+41]=pKadR;
   i32[cb+42]=pRunA; i32[cb+43]=pRunB; i32[cb+44]=pRunSpan; i32[cb+45]=pRunW; i32[cb+46]=pRunFree; i32[cb+47]=pNextFree;
   i32[cb+48]=maxSlots; i32[cb+51]=chCap; i32[cb+52]=chunkMaxSum;
-  return wasm.solveCertifiedWasm(pCtx);
+  i32[cb+53]=pAIdsBase; i32[cb+54]=pBIdsBase; i32[cb+55]=pStartsA; i32[cb+56]=pStartsB;
+  i32[cb+57]=pHunkBounds; i32[cb+58]=pRaw; i32[cb+59]=chCap;
 }
-
-function solveInternedAndFormatWasm(
-  wasm, pCtx, ptrA, pStartsA, n, ptrB, pStartsB, m,
-  prefix, suffix, midN, midM, maxId, pAIdsMid, pBIdsMid, pIdMeta,
-  workBase, jsonMode, oldBareIdx, newBareIdx, directOutPtr, directOutCap,
-) {
-  const saBase = pStartsA >> 2, sbBase = pStartsB >> 2, minMid = midN < midM ? midN : midM;
-  const fullCh = midN + midM + 4;
-  let chCap = fullCh < 4096 ? fullCh : 4096;
-  let pChO, pChP, pChDels, pChIns, scratchBase, numCh = 0;
-
-  const setChLayout = (cap) => {
-    pChO = workBase; pChP = align8(pChO + cap * 4); pChDels = align8(pChP + cap * 4); pChIns = align8(pChDels + cap * 4);
-    scratchBase = align8(pChIns + cap * 4);
-  };
-  setChLayout(chCap);
-
-  if (midN === 0 && midM === 0) numCh = 0;
-  else if (midN === 0) { ensureWasmMem(scratchBase); cachedI32[pChO>>2]=prefix; cachedI32[pChP>>2]=prefix; cachedI32[pChDels>>2]=0; cachedI32[pChIns>>2]=midM; numCh=1; }
-  else if (midM === 0) { ensureWasmMem(scratchBase); cachedI32[pChO>>2]=prefix; cachedI32[pChP>>2]=prefix; cachedI32[pChDels>>2]=midN; cachedI32[pChIns>>2]=0; numCh=1; }
-  else {
-    const fastSlots = minMid < 2048 ? minMid + 4 : 2048;
-    numCh = runCertifiedSlotPass(wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta, maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, fastSlots, chCap, 250);
-    if (numCh === -5 || numCh >= chCap) {
-      if (numCh >= chCap) { chCap = fullCh; setChLayout(chCap); }
-      const slots = numCh === -5 ? minMid + 4 : fastSlots;
-      numCh = runCertifiedSlotPass(wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta, maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, slots, chCap, 250);
-      if (numCh >= chCap) { chCap = fullCh; setChLayout(chCap); numCh = runCertifiedSlotPass(wasm, pCtx, pAIdsMid, midN, pBIdsMid, midM, pIdMeta, maxId, prefix, suffix, scratchBase, pChO, pChP, pChDels, pChIns, minMid + 4, chCap, 250); }
-    }
-    const i32 = cachedI32, cb = pCtx >> 2;
-    if (numCh < 0 || i32[cb + 50] !== 0) {
-      const fb = require('./fallback.cjs');
-      if (numCh < 0) {
-        if (chCap < fullCh) { chCap = fullCh; setChLayout(chCap); ensureWasmMem(scratchBase); }
-        const upperBound = cachedI32[cb + 49] > 0 ? cachedI32[cb + 49] : midN + midM;
-        const subA = fb.u16AToSignedI32(cachedU16, cachedI32, pAIdsMid >> 1, midN, pIdMeta >> 2);
-        const subB = fb.u16BToSignedI32(cachedU16, pBIdsMid >> 1, midM);
-        const tmpChanges = fb.myersExactPrunedJs(subA, midN, subB, midM, upperBound);
-        const chOB = pChO>>2, chPB = pChP>>2, chDB = pChDels>>2, chIB = pChIns>>2;
-        numCh = tmpChanges.length;
-        for (let k = 0; k < numCh; k++) { const tc = tmpChanges[k]; cachedI32[chOB+k]=prefix+tc.o; cachedI32[chPB+k]=prefix+tc.p; cachedI32[chDB+k]=tc.dels; cachedI32[chIB+k]=tc.ins; }
-      } else {
-        const aBase = pAIdsMid>>1, bBase = pBIdsMid>>1, metaBase = pIdMeta>>2;
-        const chOB = pChO>>2, chPB = pChP>>2, chDB = pChDels>>2, chIB = pChIns>>2;
-        const mergedO = [], mergedP = [], mergedD = [], mergedI = [];
-        const pushM = (o, p, d, ins) => {
-          const len = mergedO.length;
-          if (len > 0 && mergedO[len-1] + mergedD[len-1] === o && mergedP[len-1] + mergedI[len-1] === p) { mergedD[len-1]+=d; mergedI[len-1]+=ins; }
-          else { mergedO.push(o); mergedP.push(p); mergedD.push(d); mergedI.push(ins); }
-        };
-        for (let k = 0; k < numCh; k++) {
-          const d = cachedI32[chDB+k], ins = cachedI32[chIB+k];
-          if (d < 0 || ins < 0) {
-            const baseA = cachedI32[chOB+k], baseB = cachedI32[chPB+k], cn = -d, cm = -ins;
-            const tcList = fb.myersExactPrunedJs(fb.u16AToSignedI32(cachedU16, cachedI32, aBase+baseA, cn, metaBase), cn, fb.u16BToSignedI32(cachedU16, bBase+baseB, cm), cm, cn + cm);
-            for (let j = 0; j < tcList.length; j++) { const tc = tcList[j]; pushM(prefix+baseA+tc.o, prefix+baseB+tc.p, tc.dels, tc.ins); }
-          } else pushM(cachedI32[chOB+k], cachedI32[chPB+k], d, ins);
-        }
-        numCh = mergedO.length;
-        if (numCh > chCap) { chCap = numCh + 4; setChLayout(chCap); ensureWasmMem(scratchBase); }
-        const oB = pChO>>2, pB2 = pChP>>2, dB = pChDels>>2, iB = pChIns>>2;
-        for (let k = 0; k < numCh; k++) { cachedI32[oB+k]=mergedO[k]; cachedI32[pB2+k]=mergedP[k]; cachedI32[dB+k]=mergedD[k]; cachedI32[iB+k]=mergedI[k]; }
-      }
-    }
-  }
-
-  const i32 = cachedI32, pHunkBounds = scratchBase;
-  const totalCaseBytes = (i32[saBase + n] - i32[saBase]) + (i32[sbBase + m] - i32[sbBase]) + (n + m) * 8 + numCh * 80 + 4096;
-  let useDirect = directOutPtr > 0 && directOutCap >= totalCaseBytes, maxOutBytes = totalCaseBytes;
-  if (!useDirect) {
-    let hunkRawBytes = 0, hunkLines = 0;
-    const chOB = pChO>>2, chPB = pChP>>2, chDB = pChDels>>2, chIB = pChIns>>2;
-    for (let k = 0; k < numCh; k++) {
-      const o = i32[chOB+k], p = i32[chPB+k], d = i32[chDB+k], ins = i32[chIB+k];
-      const o0 = o > CONTEXT ? o - CONTEXT : 0, o1 = o + d + CONTEXT < n ? o + d + CONTEXT : n;
-      hunkRawBytes += (i32[saBase+o1] - i32[saBase+o0]) + (i32[sbBase+p+ins] - i32[sbBase+p]);
-      hunkLines += (o1 - o0) + ins;
-    }
-    maxOutBytes = hunkRawBytes + hunkLines * 8 + numCh * 80 + 4096;
-    useDirect = directOutPtr > 0 && directOutCap >= maxOutBytes;
-  }
-  const pOut = useDirect ? directOutPtr : align8(pHunkBounds + (chCap * 2 + 4) * 4);
-  ensureWasmMem(useDirect ? align8(pHunkBounds + (chCap * 2 + 4) * 4) : align8(pOut + maxOutBytes));
-  const outLen = wasm.formatPatch(ptrA, pStartsA, n, ptrB, pStartsB, m, pChO, pChP, pChDels, pChIns, numCh, pOut, pHunkBounds, jsonMode ? 1 : 0, oldBareIdx, newBareIdx);
-  return { pOut, outLen, usedDirect: useDirect };
-}
-
-// ============================================================================
-// Pre-Slid Overlaid 4.25 MiB Streaming Zero-JSON Engine
-// ============================================================================
 
 function skipWs(buf, pos, end) {
   while (pos < end) { const b = buf[pos]; if (b === 32 || b === 10 || b === 13 || b === 9) pos++; else break; }
@@ -867,26 +440,15 @@ function skipJsonValue(buf, pos, end) {
   pos = skipWs(buf, pos, end); if (pos >= end) return -1;
   const b = buf[pos];
   if (b === 34) return skipJsonString(buf, pos, end);
-  if (b === 123) {
-    pos = skipWs(buf, pos + 1, end); if (pos < end && buf[pos] === 125) return pos + 1;
+  if (b === 123 || b === 91) {
+    const close = b === 123 ? 125 : 93;
+    pos = skipWs(buf, pos + 1, end); if (pos < end && buf[pos] === close) return pos + 1;
     while (pos < end) {
-      pos = skipJsonString(buf, pos, end); if (pos < 0) return -1;
-      pos = skipWs(buf, pos, end); if (pos >= end || buf[pos] !== 58) return -1;
-      pos = skipJsonValue(buf, pos + 1, end); if (pos < 0) return -1;
-      pos = skipWs(buf, pos, end); if (pos >= end) return -1;
-      if (buf[pos] === 44) { pos = skipWs(buf, pos + 1, end); continue; }
-      if (buf[pos] === 125) return pos + 1;
-      return -1;
-    }
-    return -1;
-  }
-  if (b === 91) {
-    pos = skipWs(buf, pos + 1, end); if (pos < end && buf[pos] === 93) return pos + 1;
-    while (pos < end) {
+      if (b === 123) { pos = skipJsonString(buf, pos, end); if (pos < 0) return -1; pos = skipWs(buf, pos, end); if (pos >= end || buf[pos] !== 58) return -1; pos++; }
       pos = skipJsonValue(buf, pos, end); if (pos < 0) return -1;
       pos = skipWs(buf, pos, end); if (pos >= end) return -1;
       if (buf[pos] === 44) { pos = skipWs(buf, pos + 1, end); continue; }
-      if (buf[pos] === 93) return pos + 1;
+      if (buf[pos] === close) return pos + 1;
       return -1;
     }
     return -1;
@@ -906,24 +468,25 @@ function writeAllSync(fd, u8, offset, len) {
   return true;
 }
 
-function runCasesJsonCore(wasm, pRaw, rawCap, initialLen, inFd, fileOffset, totalFileSize, outFd, slotMax) {
-  const pCtx = 64, pMeta = 320;
-  const pOutArr = align8(pRaw + rawCap + 64);
-  const outArrCap = outFd >= 0 ? 655360 : Math.max(Math.min(rawCap, 3 * 1024 * 1024) + 524288, 2 * 1024 * 1024);
-  const pStartsA = align8(pOutArr + outArrCap);
+function runCasesJsonStream(wasm, pRaw, rawCap, initialLen, inFd, fileOffset, totalFileSize, outFd, slotMax) {
+  const pCtx = 64, pMeta = 320, fixedChCap = 2560;
+  // 62-page (3.875 MiB) zero-grow overlaid layout: pOutArr (960 KiB) shares hot intern+solve pages!
+  const pStartsA = align8(pRaw + rawCap + 64);
   const pStartsB = align8(pStartsA + (slotMax + 6) * 4);
-  const pAIds = align8(pStartsB + (slotMax + 6) * 4);
-  const pBIds = align8(pAIds + (slotMax + 6) * 2);
-  const pIdMeta = align8(pBIds + (slotMax + 6) * 2);
-  const workBase0 = align8(pIdMeta + (slotMax + 6) * 8);
-  const pHt = workBase0;
+  const fixedChBase = align8(pStartsB + (slotMax + 6) * 4);
+  const fixedHunkBounds = align8(fixedChBase + fixedChCap * 16);
+  const overlayBase = align8(fixedHunkBounds + (fixedChCap * 2 + 4) * 4);
+  const pOutArr = overlayBase, outArrCap = 960 * 1024;
+  const pAIds = overlayBase, pBIds = align8(pAIds + (slotMax + 6) * 2), pIdMeta = align8(pBIds + (slotMax + 6) * 2);
+  const workBase0 = align8(pIdMeta + (slotMax + 6) * 8), pHt = workBase0;
 
-  ensureWasmMem(Math.max(workBase0 + 420 * 1024, INIT_PAGES * 65536));
-  let rawLen = initialLen;
-  let rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
+  ensureWasmMem(Math.max(pOutArr + outArrCap, INIT_PAGES * 65536));
+  const fChO = fixedChBase, fChP = align8(fChO + fixedChCap * 4), fChD = align8(fChP + fixedChCap * 4), fChI = align8(fChD + fixedChCap * 4);
+  packCtxLayout(pCtx, pIdMeta, slotMax, workBase0, fChO, fChP, fChD, fChI, 2048, fixedChCap, 250, pAIds, pBIds, pStartsA, pStartsB, fixedHunkBounds, pRaw);
 
+  let rawLen = initialLen, rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
   const slideAndTopUp = (pos) => {
-    if (inFd < 0 || fileOffset >= totalFileSize) return pos;
+    if (fileOffset >= totalFileSize) return pos;
     const rem = rawLen - pos;
     if (pos > 0 && rem > 0) cachedU8.copyWithin(pRaw, pRaw + pos, pRaw + rawLen);
     rawLen = rem;
@@ -931,53 +494,36 @@ function runCasesJsonCore(wasm, pRaw, rawCap, initialLen, inFd, fileOffset, tota
       const want = Math.min(rawCap - rawLen, totalFileSize - fileOffset);
       const got = readSync(inFd, cachedU8, pRaw + rawLen, want, fileOffset);
       if (got <= 0) break;
-      rawLen += got;
-      fileOffset += got;
+      rawLen += got; fileOffset += got;
     }
     rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
     return 0;
   };
 
   let pos = skipWs(rawBuf, 0, rawLen);
-  if (pos >= rawLen || rawBuf[pos] !== 91) return null;
+  if (pos >= rawLen || rawBuf[pos] !== 91) return false;
   pos = skipWs(rawBuf, pos + 1, rawLen);
   if (pos < rawLen && rawBuf[pos] === 93) {
     pos = skipWs(rawBuf, pos + 1, rawLen);
-    if (pos !== rawLen || (inFd >= 0 && fileOffset < totalFileSize)) return null;
-    if (outFd >= 0) { const empty = new Uint8Array([91, 93]); return writeAllSync(outFd, empty, 0, 2) ? true : null; }
-    return new Uint8Array([91, 93]);
+    if (pos !== rawLen || fileOffset < totalFileSize) return false;
+    const e = new Uint8Array([91, 93]);
+    return writeAllSync(outFd, e, 0, 2);
   }
 
-  let outCursor = 0, flushedChunks = null;
+  let outCursor = 0;
   const flushOut = () => {
     if (outCursor === 0) return true;
-    if (outFd >= 0) { const ok = writeAllSync(outFd, cachedU8, pOutArr, outCursor); outCursor = 0; return ok; }
-    if (flushedChunks === null) flushedChunks = [];
-    flushedChunks.push(cachedU8.slice(pOutArr, pOutArr + outCursor));
+    const ok = writeAllSync(outFd, cachedU8, pOutArr, outCursor);
     outCursor = 0;
-    return true;
-  };
-  const writeByte = (b) => {
-    if (outCursor >= outArrCap && !flushOut()) return false;
-    cachedU8[pOutArr + outCursor++] = b;
-    return true;
-  };
-  const writeAscii = (s) => {
-    if (outCursor + s.length > outArrCap && !flushOut()) return false;
-    for (let i = 0; i < s.length; i++) cachedU8[pOutArr + outCursor++] = s.charCodeAt(i);
-    return true;
+    return ok;
   };
 
-  if (!writeByte(91)) return null;
   let caseIdx = 0;
-  const metaBase = pMeta >> 2, aBase = pAIds >> 1, bBase = pBIds >> 1, idMetaBase = pIdMeta >> 2;
+  const metaBase = pMeta >> 2, cb = pCtx >> 2;
 
   while (pos < rawLen) {
-    if (inFd >= 0 && fileOffset < totalFileSize && pos > 0) {
-      pos = slideAndTopUp(pos);
-      pos = skipWs(rawBuf, pos, rawLen);
-    }
-    if (pos >= rawLen || rawBuf[pos] !== 123) return null;
+    if (fileOffset < totalFileSize && pos > 0) { pos = slideAndTopUp(pos); pos = skipWs(rawBuf, pos, rawLen); }
+    if (pos >= rawLen || rawBuf[pos] !== 123) return false;
     pos = skipWs(rawBuf, pos + 1, rawLen);
 
     let gotOld = false, gotNew = false, n = 0, bareA = 0, maxId = 0, m = 0, bareB = 0;
@@ -985,143 +531,117 @@ function runCasesJsonCore(wasm, pRaw, rawCap, initialLen, inFd, fileOffset, tota
     while (pos < rawLen && rawBuf[pos] !== 125) {
       const kAfterInput = matchKey(rawBuf, pos, rawLen, 'input');
       if (kAfterInput >= 0) {
-        pos = skipWs(rawBuf, kAfterInput, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
-        pos = skipWs(rawBuf, pos + 1, rawLen); if (pos >= rawLen || rawBuf[pos] !== 123) return null;
+        pos = skipWs(rawBuf, kAfterInput, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return false;
+        pos = skipWs(rawBuf, pos + 1, rawLen); if (pos >= rawLen || rawBuf[pos] !== 123) return false;
         pos = skipWs(rawBuf, pos + 1, rawLen);
-
         while (pos < rawLen && rawBuf[pos] !== 125) {
           const kOld = matchKey(rawBuf, pos, rawLen, 'old');
           const kNew = kOld < 0 ? matchKey(rawBuf, pos, rawLen, 'new') : -1;
           if (kOld >= 0) {
-            pos = skipWs(rawBuf, kOld, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
-            pos = skipWs(rawBuf, pos + 1, rawLen); if (pos >= rawLen || rawBuf[pos] !== 34) return null;
+            pos = skipWs(rawBuf, kOld, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return false;
+            pos = skipWs(rawBuf, pos + 1, rawLen); if (pos >= rawLen || rawBuf[pos] !== 34) return false;
             cachedI32[metaBase] = slotMax;
             n = wasm.scanAndInternOld(pRaw, pos, rawLen, pStartsA, pMeta, pHt, pAIds, pIdMeta);
-            if (n < 0) return null;
+            if (n < 0) return false;
             pos = cachedI32[metaBase]; bareA = cachedI32[metaBase + 1]; maxId = cachedI32[metaBase + 3]; gotOld = true;
           } else if (kNew >= 0) {
-            if (!gotOld) return null;
-            pos = skipWs(rawBuf, kNew, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
-            pos = skipWs(rawBuf, pos + 1, rawLen); if (pos >= rawLen || rawBuf[pos] !== 34) return null;
+            if (!gotOld) return false;
+            pos = skipWs(rawBuf, kNew, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return false;
+            pos = skipWs(rawBuf, pos + 1, rawLen); if (pos >= rawLen || rawBuf[pos] !== 34) return false;
             cachedI32[metaBase] = slotMax;
             m = wasm.scanAndInternNew(pRaw, pos, rawLen, pStartsB, pMeta, pStartsA, n, bareA, pHt, pAIds, pBIds, pIdMeta, 0);
-            if (m < 0) return null;
+            if (m < 0) return false;
             pos = cachedI32[metaBase]; bareB = cachedI32[metaBase + 1]; gotNew = true;
           } else {
-            const kEnd = skipJsonString(rawBuf, pos, rawLen); if (kEnd < 0) return null;
-            for (let q = pos + 1; q < kEnd - 1; q++) if (rawBuf[q] === 92) return null;
-            pos = skipWs(rawBuf, kEnd, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
-            pos = skipJsonValue(rawBuf, pos + 1, rawLen); if (pos < 0) return null;
+            const kEnd = skipJsonString(rawBuf, pos, rawLen); if (kEnd < 0) return false;
+            for (let q = pos + 1; q < kEnd - 1; q++) if (rawBuf[q] === 92) return false;
+            pos = skipWs(rawBuf, kEnd, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return false;
+            pos = skipJsonValue(rawBuf, pos + 1, rawLen); if (pos < 0) return false;
           }
           pos = skipWs(rawBuf, pos, rawLen);
           if (pos < rawLen && rawBuf[pos] === 44) { pos = skipWs(rawBuf, pos + 1, rawLen); continue; }
           if (pos < rawLen && rawBuf[pos] === 125) break;
-          return null;
+          return false;
         }
-        if (pos >= rawLen || rawBuf[pos] !== 125) return null;
+        if (pos >= rawLen || rawBuf[pos] !== 125) return false;
         pos++;
       } else {
-        const kEnd = skipJsonString(rawBuf, pos, rawLen); if (kEnd < 0) return null;
-        for (let q = pos + 1; q < kEnd - 1; q++) if (rawBuf[q] === 92) return null;
-        pos = skipWs(rawBuf, kEnd, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return null;
-        pos = skipJsonValue(rawBuf, pos + 1, rawLen); if (pos < 0) return null;
+        const kEnd = skipJsonString(rawBuf, pos, rawLen); if (kEnd < 0) return false;
+        for (let q = pos + 1; q < kEnd - 1; q++) if (rawBuf[q] === 92) return false;
+        pos = skipWs(rawBuf, kEnd, rawLen); if (pos >= rawLen || rawBuf[pos] !== 58) return false;
+        pos = skipJsonValue(rawBuf, pos + 1, rawLen); if (pos < 0) return false;
       }
-
       pos = skipWs(rawBuf, pos, rawLen);
       if (pos < rawLen && rawBuf[pos] === 44) { pos = skipWs(rawBuf, pos + 1, rawLen); continue; }
       if (pos < rawLen && rawBuf[pos] === 125) break;
-      return null;
+      return false;
     }
 
-    if (pos >= rawLen || rawBuf[pos] !== 125 || !gotOld || !gotNew) return null;
+    if (pos >= rawLen || rawBuf[pos] !== 125 || !gotOld || !gotNew) return false;
     pos++;
 
-    if (caseIdx > 0 && !writeByte(44)) return null;
-
-    const u16 = cachedU16, i32 = cachedI32;
-    let prefix = 0; const minNM = n < m ? n : m;
-    while (prefix < minNM) {
-      const id = u16[aBase + prefix];
-      if (id !== u16[bBase + prefix]) break;
-      const o = idMetaBase + (id << 1); i32[o]--; i32[o + 1]--;
-      prefix++;
-    }
-    if (prefix === n && prefix === m) {
-      if (!writeAscii(`"${FORMAT} old=${n} new=${n} hunks=0 deleted=0 inserted=0\\n"`)) return null;
+    cachedI32[cb + 6] = maxId;
+    const outLen = wasm.trimSolveAndFormat(pCtx, n, m, pOutArr + 1, outArrCap - 2, 1, bareA ? n - 1 : -1, bareB ? m - 1 : -1);
+    if (outLen >= 0) {
+      cachedU8[pOutArr] = caseIdx === 0 ? 91 : 44;
+      outCursor = 1 + outLen;
     } else {
-      let suffix = 0; const maxSuf = minNM - prefix;
-      while (suffix < maxSuf) {
-        const id = u16[aBase + n - 1 - suffix];
-        if (id !== u16[bBase + m - 1 - suffix]) break;
-        const o = idMetaBase + (id << 1); i32[o]--; i32[o + 1]--;
-        suffix++;
-      }
-      const midN = n - prefix - suffix, midM = m - prefix - suffix;
-      const res = solveInternedAndFormatWasm(
-        wasm, pCtx, pRaw, pStartsA, n, pRaw, pStartsB, m, prefix, suffix, midN, midM, maxId,
+      const fb = require('./fallback.cjs');
+      const prefix = cachedI32[cb + 7], suffix = cachedI32[cb + 8];
+      const res = fb.solveInternedAndFormatWasm(
+        wasm, pCtx, pRaw, pStartsA, n, pRaw, pStartsB, m, prefix, suffix, n - prefix - suffix, m - prefix - suffix, maxId,
         pAIds + (prefix << 1), pBIds + (prefix << 1), pIdMeta,
         workBase0, true, bareA ? n - 1 : -1, bareB ? m - 1 : -1,
-        pOutArr + outCursor, outArrCap - outCursor,
+        pOutArr + 1, outArrCap - 2, fixedChBase, fixedHunkBounds,
       );
-      if (res === null) return null;
       rawBuf = cachedU8.subarray(pRaw, pRaw + rawLen);
-      if (res.usedDirect) outCursor += res.outLen;
-      else if (outFd >= 0) {
-        if (!flushOut() || !writeAllSync(outFd, cachedU8, res.pOut, res.outLen)) return null;
-      } else {
-        if (!flushOut()) return null;
-        flushedChunks.push(cachedU8.slice(res.pOut, res.pOut + res.outLen));
+      if (res === null) return false;
+      if (res.usedDirect) { cachedU8[pOutArr] = caseIdx === 0 ? 91 : 44; outCursor = 1 + res.outLen; }
+      else {
+        const lead = new Uint8Array([caseIdx === 0 ? 91 : 44]);
+        if (!writeAllSync(outFd, lead, 0, 1) || !writeAllSync(outFd, cachedU8, res.pOut, res.outLen)) return false;
+        outCursor = 0;
       }
     }
-
-    if (outFd >= 0 && outCursor > 0 && !flushOut()) return null;
 
     caseIdx++;
     pos = skipWs(rawBuf, pos, rawLen);
-    if (pos >= rawLen && inFd >= 0 && fileOffset < totalFileSize) {
-      pos = slideAndTopUp(pos);
-      pos = skipWs(rawBuf, pos, rawLen);
+    if (pos >= rawLen && fileOffset < totalFileSize) { pos = slideAndTopUp(pos); pos = skipWs(rawBuf, pos, rawLen); }
+    if (pos < rawLen && rawBuf[pos] === 44) {
+      if (outCursor > 0 && !flushOut()) return false;
+      pos = skipWs(rawBuf, pos + 1, rawLen); continue;
     }
-    if (pos < rawLen && rawBuf[pos] === 44) { pos = skipWs(rawBuf, pos + 1, rawLen); continue; }
     if (pos < rawLen && rawBuf[pos] === 93) {
       pos = skipWs(rawBuf, pos + 1, rawLen);
-      if (pos !== rawLen || (inFd >= 0 && fileOffset < totalFileSize)) return null;
-      break;
+      if (pos !== rawLen || fileOffset < totalFileSize) return false;
+      if (outCursor >= outArrCap && !flushOut()) return false;
+      cachedU8[pOutArr + outCursor++] = 93;
+      return flushOut();
     }
-    return null;
+    return false;
   }
-
-  if (!writeByte(93)) return null;
-  if (outFd >= 0) return flushOut() ? true : null;
-  if (flushedChunks === null) return cachedU8.subarray(pOutArr, pOutArr + outCursor);
-  if (outCursor > 0) flushedChunks.push(cachedU8.slice(pOutArr, pOutArr + outCursor));
-  return Buffer.concat(flushedChunks);
+  return false;
 }
 
 function runCasesJsonFileToFile(casesPath, outPath) {
   const inFd = openSync(casesPath, 'r');
   let outFd = -1;
   try {
-    const totalSize = fstatSync(inFd).size;
-    const pRaw = 384;
-    const rawCap = Math.min(totalSize, 2686976); // 2.56 MiB pre-slid window
+    const totalSize = fstatSync(inFd).size, pRaw = 384;
+    const rawCap = Math.min(totalSize, 2621440);
     const wasm = ensureWasmMem(Math.max(pRaw + rawCap + 64, INIT_PAGES * 65536));
     let got = 0;
     while (got < rawCap) { const n = readSync(inFd, cachedU8, pRaw + got, rawCap - got, got); if (n <= 0) break; got += n; }
     if (got !== rawCap) return false;
     outFd = openSync(outPath, 'w');
-    if (runCasesJsonCore(wasm, pRaw, rawCap, got, inFd, got, totalSize, outFd, 36000) === true) return true;
-    // Retry once with full file & 65530 line slots if a case exceeded 2.56 MiB or 36k lines
+    if (runCasesJsonStream(wasm, pRaw, rawCap, got, inFd, got, totalSize, outFd, 33000)) return true;
     closeSync(outFd); outFd = -1;
     const fullWasm = ensureWasmMem(pRaw + totalSize + 64);
     let fg = 0;
     while (fg < totalSize) { const n = readSync(inFd, cachedU8, pRaw + fg, totalSize - fg, fg); if (n <= 0) break; fg += n; }
     if (fg !== totalSize) return false;
-    const fullRes = runCasesJsonCore(fullWasm, pRaw, totalSize, totalSize, -1, totalSize, totalSize, -1, 65530);
-    if (fullRes !== null) {
-      outFd = openSync(outPath, 'w');
-      return writeAllSync(outFd, fullRes, 0, fullRes.length);
-    }
+    const fullRes = require('./fallback.cjs').runCasesJsonCoreJs(fullWasm, pRaw, totalSize, totalSize, 65530);
+    if (fullRes !== null) { outFd = openSync(outPath, 'w'); return writeAllSync(outFd, fullRes, 0, fullRes.length); }
     return false;
   } finally {
     closeSync(inFd);
@@ -1130,22 +650,14 @@ function runCasesJsonFileToFile(casesPath, outPath) {
 }
 
 module.exports = {
-  INIT_PAGES,
-  buildWasmBinary,
-  getWasmCore,
-  ensureWasmMem,
-  getViews,
-  solveInternedAndFormatWasm,
-  runCasesJsonCore,
-  runCasesJsonFileToFile,
+  INIT_PAGES, buildWasmBinary, getWasmCore, ensureWasmMem, getViews,
+  align8, packCtxLayout, runCasesJsonFileToFile,
 };
 
-// Direct CLI execution when required by 19B main.ts
 if (require.main && require.main.filename.endsWith('main.ts')) {
   const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  const casesPath = `${INPUT_DIR}/cases.json`;
-  const outPath = `${OUTPUT_DIR}/answers.json`;
+  const casesPath = `${INPUT_DIR}/cases.json`, outPath = `${OUTPUT_DIR}/answers.json`;
   if (!runCasesJsonFileToFile(casesPath, outPath)) {
     const { readFileSync, writeFileSync } = require('node:fs');
     const { run } = require('./fallback.cjs');
