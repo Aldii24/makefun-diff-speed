@@ -81,8 +81,8 @@ static bool solve(w2c_engine *e, uint8_t *mem, uint32_t size, int fd) {
     uint32_t *ht=(uint32_t *)(mem+WORK);
     uint16_t *old_ids=(uint16_t *)(mem+IDS_A), *new_ids=(uint16_t *)(mem+IDS_B);
     line_info *counts=(line_info *)(mem+ID_META);
-    if (!split_lines(&c,a,&n,&old_bare) || !take(&c, ',') || !field(&c,"new",3)) return false;
-    ctx[6]=intern(c.bytes,ht,a,old_ids,counts,n);
+    if (!split_lines(&c,a,&n,&old_bare,ht,old_ids,counts) || !take(&c, ',') || !field(&c,"new",3)) return false;
+    ctx[6]=n;
     if (!scan_new(&c,ht,a,b,old_ids,new_ids,counts,n,old_bare,&m,&new_bare) ||
         !take(&c, '}') || !take(&c, '}')) return false;
     int32_t length = patch(e, mem, n, m, old_bare, new_bare);
@@ -137,8 +137,29 @@ static napi_value run(napi_env env, napi_callback_info info) {
   napi_get_boolean(env, ok, &result);
   return result;
 }
+static bool file_path(char *out,const char *setting,const char *base,const char *file) {
+  const char *dir=getenv(setting);
+  if(!dir)dir=base;
+  size_t n=strlen(dir),f=strlen(file);
+  if(n+f+1>=PATH_MAX)return false;
+  memcpy(out,dir,n);
+  out[n]='/';
+  memcpy(out+n+1,file,f+1);
+  return true;
+}
+static napi_value run_default(napi_env env,napi_callback_info info) {
+  char input[PATH_MAX], output[PATH_MAX];
+  bool ok=can_scan() && file_path(input,"MAKEFUN_INPUT_DIR","/input","cases.json")
+    && file_path(output,"MAKEFUN_OUTPUT_DIR","/output","answers.json") && run_files(input,output);
+  napi_value result;
+  napi_get_boolean(env,ok,&result);
+  return result;
+}
 NAPI_MODULE_INIT() {
   napi_value fn;
   napi_create_function(env, "run", NAPI_AUTO_LENGTH, run, NULL, &fn);
+  napi_value from_env;
+  napi_create_function(env,"main",NAPI_AUTO_LENGTH,run_default,NULL,&from_env);
+  napi_set_named_property(env,fn,"main",from_env);
   return fn;
 }

@@ -11,16 +11,21 @@ static void number(destination *d, unsigned v) {
   do {*d->pos++=tmp[--used];} while(used);
 }
 #define LITERAL(d,s) append(d,s,sizeof(s)-1)
-static bool line(destination *d,const uint8_t *src,const uint32_t *lines,unsigned i,
+static SCANNER bool line(destination *d,const uint8_t *src,const uint32_t *lines,unsigned i,
                  uint8_t prefix,unsigned bare_line) {
   unsigned len=lines[i+1]-lines[i];
   if ((size_t)(d->end-d->pos)<len+6u) return false;
   *d->pos++=prefix;
-  memcpy(d->pos,src+lines[i],len); d->pos+=len;
+  const uint8_t *in=src+lines[i];
+  if(len<=64 && d->end-d->pos>=64){
+    _mm256_storeu_si256((__m256i*)d->pos,_mm256_loadu_si256((const __m256i*)in));
+    if(len>32) _mm256_storeu_si256((__m256i*)(d->pos+32),_mm256_loadu_si256((const __m256i*)(in+32)));
+  } else memcpy(d->pos,in,len);
+  d->pos+=len;
   if(i==bare_line){memcpy(d->pos,"\\n%\\n",5);d->pos+=5;}
   return true;
 }
-static int patch(w2c_engine *engine,uint8_t *mem,unsigned n,unsigned m,bool bare_a,bool bare_b) {
+static SCANNER int patch(w2c_engine *engine,uint8_t *mem,unsigned n,unsigned m,bool bare_a,bool bare_b) {
   uint32_t *ctx=(uint32_t*)(mem+CTX), *sa=(uint32_t*)(mem+START_A), *sb=(uint32_t*)(mem+START_B);
   uint16_t *a=(uint16_t*)(mem+IDS_A), *b=(uint16_t*)(mem+IDS_B);
   uint32_t *old=(uint32_t*)(mem+CH_0), *neu=(uint32_t*)(mem+CH_1),

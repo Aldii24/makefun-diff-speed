@@ -3,9 +3,40 @@
 #include <immintrin.h>
 typedef struct { uint32_t old_info, new_info; } line_info;
 #define SCANNER __attribute__((target("avx2,sse4.2,crc32")))
-static SCANNER bool split_lines(json_cursor *c, uint32_t *starts, uint32_t *count, bool *bare) {
+static SCANNER inline uint32_t line_hash(const uint8_t *p, unsigned len) {
+  uint64_t a, b;
+  memcpy(&a,p,8);
+  if (len < 8) return _mm_crc32_u64(len, a & (UINT64_MAX >> ((8-len)*8)));
+  memcpy(&b,p+len-8,8);
+  return _mm_crc32_u64(_mm_crc32_u64(len,a),b);
+}
+static SCANNER inline bool same(const uint8_t *raw, const uint32_t *start, unsigned idx,
+                                const uint8_t *p, unsigned len) {
+  return start[idx+1]-start[idx] == len && memcmp(raw+start[idx],p,len)==0;
+}
+static SCANNER inline void index_old_line(const uint8_t *raw, uint32_t *ht, const uint32_t *starts,
+                                        uint16_t *ids, line_info *counts, unsigned i) {
+  unsigned len=starts[i+1]-starts[i];
+  const uint8_t *p=raw+starts[i];
+  uint32_t h=line_hash(p,len), tag=h&0xffff0000u;
+  for(unsigned slot=h&65535;;slot=(slot+1)&65535) {
+    uint32_t x=ht[slot];
+    if(!x) {
+      unsigned id=i+1;
+      ht[slot]=tag|id; ids[i]=id; counts[id]=(line_info){(i<<16)|1,0};
+      return;
+    }
+    unsigned id=x&65535;
+    if((x&0xffff0000u)==tag && same(raw,starts,id-1,p,len)) {
+      ids[i]=id; ++counts[id].old_info;
+      return;
+    }
+  }
+}
+static SCANNER bool split_lines(json_cursor *c, uint32_t *starts, uint32_t *count, bool *bare, uint32_t *ht, uint16_t *ids, line_info *counts) {
   if (!take(c, '"')) return false;
   unsigned i = c->pos, n = 0;
+  memset(ht,0,65536*sizeof(*ht));
   starts[0] = i;
   const __m256i slash = _mm256_set1_epi8('\\'), quote = _mm256_set1_epi8('"');
   const __m256i lo = _mm256_set1_epi8(32);
@@ -22,53 +53,18 @@ static SCANNER bool split_lines(json_cursor *c, uint32_t *starts, uint32_t *coun
       unsigned ch = c->bytes[pos];
       if (ch == '"') {
         *bare = starts[n] != pos;
-        if (*bare) { if (n >= SLOTS) return false; starts[++n] = pos; }
+        if (*bare) { if (n >= SLOTS) return false; starts[n+1] = pos; index_old_line(c->bytes,ht,starts,ids,counts,n++); }
         *count = n; c->pos = pos+1; return true;
       }
       if (ch != '\\' || pos+1 >= c->size) return false;
       unsigned esc = c->bytes[pos+1];
-      if (esc == 'n') { if (n >= SLOTS) return false; starts[++n] = pos+2; }
+      if (esc == 'n') { if (n >= SLOTS) return false; starts[n+1] = pos+2; index_old_line(c->bytes,ht,starts,ids,counts,n++); }
       else if (esc != 'r') return false;
       mask &= mask-1;
     }
     i += 32;
   }
   return false;
-}
-static SCANNER inline uint32_t line_hash(const uint8_t *p, unsigned len) {
-  uint64_t a, b;
-  memcpy(&a,p,8);
-  if (len < 8) return _mm_crc32_u64(len, a & (UINT64_MAX >> ((8-len)*8)));
-  memcpy(&b,p+len-8,8);
-  return _mm_crc32_u64(_mm_crc32_u64(len,a),b);
-}
-static SCANNER inline bool same(const uint8_t *raw, const uint32_t *start, unsigned idx,
-                                const uint8_t *p, unsigned len) {
-  return start[idx+1]-start[idx] == len && memcmp(raw+start[idx],p,len)==0;
-}
-static SCANNER uint32_t intern(const uint8_t *raw, uint32_t *ht, uint32_t *sa,
-                               uint16_t *a, line_info *meta, unsigned n) {
-  memset(ht,0,65536*sizeof(*ht));
-  unsigned ids = 0;
-  for (unsigned i=0; i<n; ++i) {
-    unsigned len=sa[i+1]-sa[i]; const uint8_t *p=raw+sa[i];
-    uint32_t h=line_hash(p,len), tag=h&0xffff0000u;
-    unsigned slot=h&65535, id;
-    for (;;) {
-      uint32_t x=ht[slot];
-      if (!x) {
-        id=++ids; ht[slot]=tag|id;
-        meta[id]=(line_info){(i<<16)|1,0}; break;
-      }
-      id=x&65535;
-      if ((x&0xffff0000u)==tag && same(raw,sa,meta[id].old_info>>16,p,len)) {
-        ++meta[id].old_info; break;
-      }
-      slot=(slot+1)&65535;
-    }
-    a[i]=id;
-  }
-  return ids;
 }
 // Transfer runs of equal, already-indexed lines directly from the old text.
 // When a run breaks, look up the next entire line and resynchronize at a unique hit.
@@ -132,7 +128,7 @@ static SCANNER bool scan_new(json_cursor *c,uint32_t *ht,const uint32_t *sa,uint
     for(unsigned slot=h&65535;ht[slot];slot=(slot+1)&65535) {
       uint32_t x=ht[slot];
       unsigned candidate=x&65535;
-      if((x&0xffff0000u)==tag && same(raw,sa,meta[candidate].old_info>>16,p,len)){
+      if((x&0xffff0000u)==tag && same(raw,sa,candidate-1,p,len)){
         id=candidate;
         if((meta[id].old_info&65535)==1)hint=(meta[id].old_info>>16)+1;
         break;
